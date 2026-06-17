@@ -2,11 +2,28 @@ import pathlib
 
 ### Task parameters
 DATA_DIR = '<put your data dir here>'
+BRUSH_RAW_DATA_DIR = '/mnt/data/lcx/data/brush/data_collect/2026-06-15'
+BRUSH_HDF5_DATA_DIR = '/mnt/data/lcx/data/brush/hdf5/2026-06-15'
+
+TASK_CONFIGS = {
+    'brush_tool_pose_2026_06_15': {
+        'dataset_dir': BRUSH_HDF5_DATA_DIR,
+        'raw_dataset_dir': BRUSH_RAW_DATA_DIR,
+        'num_episodes': 24,
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'scan_2d'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+    },
+}
+
 SIM_TASK_CONFIGS = {
     'sim_transfer_cube_scripted':{
         'dataset_dir': '/mnt/data/lcx/act/data',
         'num_episodes': 50,
         'episode_len': 400,
+        'state_dim': 14,
         'camera_names': ['top']
     },
 
@@ -14,6 +31,7 @@ SIM_TASK_CONFIGS = {
         'dataset_dir': DATA_DIR + '/sim_transfer_cube_human',
         'num_episodes': 50,
         'episode_len': 400,
+        'state_dim': 14,
         'camera_names': ['top']
     },
 
@@ -21,6 +39,7 @@ SIM_TASK_CONFIGS = {
         'dataset_dir': DATA_DIR + '/sim_insertion_scripted',
         'num_episodes': 50,
         'episode_len': 400,
+        'state_dim': 14,
         'camera_names': ['top']
     },
 
@@ -28,6 +47,7 @@ SIM_TASK_CONFIGS = {
         'dataset_dir': DATA_DIR + '/sim_insertion_human',
         'num_episodes': 50,
         'episode_len': 500,
+        'state_dim': 14,
         'camera_names': ['top']
     },
 }
