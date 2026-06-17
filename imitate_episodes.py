@@ -39,15 +39,21 @@ def main(args):
         from constants import SIM_TASK_CONFIGS
         task_config = SIM_TASK_CONFIGS[task_name]
     else:
-        from aloha_scripts.constants import TASK_CONFIGS
-        task_config = TASK_CONFIGS[task_name]
+        from constants import TASK_CONFIGS
+        if task_name in TASK_CONFIGS:
+            task_config = TASK_CONFIGS[task_name]
+        else:
+            from aloha_scripts.constants import TASK_CONFIGS as ALOHA_TASK_CONFIGS
+            task_config = ALOHA_TASK_CONFIGS[task_name]
     dataset_dir = task_config['dataset_dir']
     num_episodes = task_config['num_episodes']
     episode_len = task_config['episode_len']
     camera_names = task_config['camera_names']
+    state_dim = task_config.get('state_dim', 14)
+    action_offset = task_config.get('action_offset', None)
+    max_episode_len = task_config.get('max_episode_len', episode_len)
 
     # fixed parameters
-    state_dim = 14
     lr_backbone = 1e-5
     backbone = 'resnet18'
     if policy_class == 'ACT':
@@ -65,10 +71,11 @@ def main(args):
                          'dec_layers': dec_layers,
                          'nheads': nheads,
                          'camera_names': camera_names,
+                         'state_dim': state_dim,
                          }
     elif policy_class == 'CNNMLP':
         policy_config = {'lr': args['lr'], 'lr_backbone': lr_backbone, 'backbone' : backbone, 'num_queries': 1,
-                         'camera_names': camera_names,}
+                         'camera_names': camera_names, 'state_dim': state_dim,}
     else:
         raise NotImplementedError
 
@@ -83,12 +90,16 @@ def main(args):
         'policy_config': policy_config,
         'task_name': task_name,
         'seed': args['seed'],
+        'save_every': args['save_every'],
         'temporal_agg': args['temporal_agg'],
         'camera_names': camera_names,
-        'real_robot': not is_sim
+        'real_robot': not is_sim,
+        'real_robot_eval': task_config.get('real_robot_eval', not is_sim),
     }
 
     if is_eval:
+        if config['real_robot'] and not config['real_robot_eval']:
+            raise NotImplementedError(f"Offline task '{task_name}' does not support --eval without a real robot env.")
         ckpt_names = [f'policy_best.ckpt']
         results = []
         for ckpt_name in ckpt_names:
@@ -100,7 +111,23 @@ def main(args):
         print()
         exit()
 
-    train_dataloader, val_dataloader, stats, _ = load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val)
+    train_dataloader, val_dataloader, stats, _ = load_data(
+        dataset_dir,
+        num_episodes,
+        camera_names,
+        batch_size_train,
+        batch_size_val,
+        max_episode_len=max_episode_len,
+        action_offset=action_offset,
+    )
+    effective_max_episode_len = max_episode_len or stats['max_episode_len']
+    if policy_class == 'ACT':
+        assert effective_max_episode_len >= args['chunk_size'], (
+            f"max_episode_len ({effective_max_episode_len}) must be >= "
+            f"chunk_size ({args['chunk_size']}) for ACT training."
+        )
+    if config['episode_len'] is None:
+        config['episode_len'] = stats['max_episode_len']
 
     # save dataset stats
     if not os.path.isdir(ckpt_dir):
@@ -323,6 +350,7 @@ def train_bc(train_dataloader, val_dataloader, config):
     num_epochs = config['num_epochs']
     ckpt_dir = config['ckpt_dir']
     seed = config['seed']
+    save_every = config['save_every']
     policy_class = config['policy_class']
     policy_config = config['policy_config']
 
@@ -377,7 +405,7 @@ def train_bc(train_dataloader, val_dataloader, config):
             summary_string += f'{k}: {v.item():.3f} '
         print(summary_string)
 
-        if epoch % 100 == 0:
+        if save_every > 0 and epoch > 0 and epoch % save_every == 0:
             ckpt_path = os.path.join(ckpt_dir, f'policy_epoch_{epoch}_seed_{seed}.ckpt')
             torch.save(policy.state_dict(), ckpt_path)
             plot_history(train_history, validation_history, epoch, ckpt_dir, seed)
@@ -424,6 +452,8 @@ if __name__ == '__main__':
     parser.add_argument('--seed', action='store', type=int, help='seed', required=True)
     parser.add_argument('--num_epochs', action='store', type=int, help='num_epochs', required=True)
     parser.add_argument('--lr', action='store', type=float, help='lr', required=True)
+    parser.add_argument('--save_every', action='store', type=int, default=100,
+                        help='Save periodic checkpoints every N epochs. Set <=0 to disable periodic checkpoints.')
 
     # for ACT
     parser.add_argument('--kl_weight', action='store', type=int, help='KL Weight', required=False)

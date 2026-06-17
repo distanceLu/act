@@ -12,8 +12,8 @@
 ## 1. 数据总览
 
 ```text
-数据集名称：auto_welding_data_collect_2026_06_15
-任务名称：welding_tool_pose_imitation_6d_tcp_pose（建议名，待确认）
+数据集名称：auto_brush_data_collect_2026_06_15
+任务名称：brush_tool_pose_imitation_6d_tcp_pose（建议名，待确认）
 数据来源：真实机器人 + 人工遥操作/交互控制采集（从采集脚本语义推断）
 OSS bucket：gpu-ai
 OSS endpoint：未在本地文件中发现，待确认
@@ -30,8 +30,8 @@ OSS 路径前缀：oss://gpu-ai/lcx/brush_pen/data_collect/
 建议的 `constants.py` 任务配置：
 
 ```text
-task_name: welding_tool_pose_2026_06_15
-dataset_dir: /home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/welding_tool_pose_2026_06_15
+task_name: brush_tool_pose_2026_06_15
+dataset_dir: /home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15
 num_episodes: 24
 episode_len: 不固定；建议转换时以每个 HDF5 的实际 T 为准，训练端用 padding
 camera_names:
@@ -277,7 +277,7 @@ HDF5 建议 shape：HWC
 fps：session_meta.json 中 capture_3d_2d_hz = 5.0
 是否同步：未严格同步，需要预处理按时间戳最近邻对齐；因 3D/scan_2d 帧率低于熔池相机，目标时间轴上缺少 3D 帧时复制时间戳最接近的 3D 图像
 是否有丢帧：未标注，需要校验脚本统计相邻时间戳 gap；重复使用最近邻 3D 图像时应记录 repeat 次数
-是否需要 resize：建议 resize 到训练统一尺寸，例如 320x240 或 640x480
+是否需要 resize：第一版建议 resize 到与 pool 相同的训练尺寸，例如 320x256；当前 ACT loader 会将多相机图像 stack 成一个张量，因此两路相机 H/W 必须一致
 是否需要 crop/旋转/翻转：暂时不裁剪；旋转/翻转未发现元数据，需人工视觉确认
 内参/外参：未发现
 安装位置说明：3D 相机输出的无激光 2D 图，具体安装位姿待补充
@@ -361,7 +361,7 @@ scripts/convert_data_collect_to_act_hdf5.py
 输出：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/welding_tool_pose_2026_06_15/
+/home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15/
   episode_0.hdf5
   episode_1.hdf5
   ...
