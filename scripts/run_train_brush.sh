@@ -6,9 +6,9 @@ cd "$(dirname "$0")/.."
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
 
-CUDA_VISIBLE_DEVICES=7 python3 imitate_episodes.py \
+CUDA_VISIBLE_DEVICES=0 python3 imitate_episodes.py \
   --task_name brush_tool_pose_2026_06_15 \
-  --ckpt_dir /mnt/data/lcx/act/ckpt/brush \
+  --ckpt_dir scripts/models/brush_policy \
   --policy_class ACT \
   --kl_weight 10 \
   --chunk_size 30 \
