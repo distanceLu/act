@@ -2,8 +2,8 @@ import pathlib
 
 ### Task parameters
 DATA_DIR = '<put your data dir here>'
-BRUSH_RAW_DATA_DIR = '/mnt/data/lcx/data/brush/data_collect/2026-06-15'
-BRUSH_HDF5_DATA_DIR = '/mnt/data/lcx/data/brush/hdf5/2026-06-15'
+BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
+BRUSH_HDF5_DATA_DIR = '/home/shugen/yanjie/act/data/brush_hdf5/2026-06-15'
 
 TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {

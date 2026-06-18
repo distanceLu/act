@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Run an ACT brush policy on the real robot through the ROS2 /mov_jog service."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import ctypes
+import os
+import pickle
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = REPO_ROOT.parent
+ROS2_WS = WORKSPACE_ROOT / "ros2_ws"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _prepend_env_path(var_name: str, value: str) -> None:
+    current = os.environ.get(var_name, "")
+    items = [item for item in current.split(os.pathsep) if item]
+    if value in items:
+        return
+    os.environ[var_name] = value if not current else value + os.pathsep + current
+
+
+def bootstrap_local_ros_paths() -> None:
+    pyver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    install_root = ROS2_WS / "install"
+    candidates = [
+        ROS2_WS / "venv" / "lib" / pyver / "site-packages",
+    ]
+    lib_dirs: list[Path] = []
+    if install_root.is_dir():
+        for child in sorted(install_root.iterdir()):
+            lib_dir = child / "lib"
+            if lib_dir.is_dir():
+                lib_dirs.append(lib_dir)
+            site_packages = child / "lib" / pyver / "site-packages"
+            if site_packages.is_dir():
+                candidates.append(site_packages)
+
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        resolved = str(candidate.resolve())
+        if resolved not in sys.path:
+            sys.path.insert(0, resolved)
+        _prepend_env_path("PYTHONPATH", resolved)
+        _prepend_env_path("LD_LIBRARY_PATH", resolved)
+
+    for lib_dir in lib_dirs:
+        resolved = str(lib_dir.resolve())
+        _prepend_env_path("LD_LIBRARY_PATH", resolved)
+        _prepend_env_path("LIBRARY_PATH", resolved)
+        for library_path in sorted(lib_dir.glob("lib*.so")):
+            try:
+                ctypes.CDLL(str(library_path), mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                continue
+
+
+from constants import DT, TASK_CONFIGS
+from policy import ACTPolicy, CNNMLPPolicy
+
+
+def make_policy(policy_class: str, policy_config: dict[str, Any]) -> torch.nn.Module:
+    if policy_class == "ACT":
+        return ACTPolicy(policy_config)
+    if policy_class == "CNNMLP":
+        return CNNMLPPolicy(policy_config)
+    raise NotImplementedError(f"Unsupported policy class: {policy_class}")
+
+
+def image_to_rgb(height: int, width: int, encoding: str, step: int, data: bytes) -> np.ndarray:
+    encoding = encoding.lower()
+
+    def reshape(channels: int) -> np.ndarray:
+        itemsize = 1
+        row_bytes = step
+        expected = width * channels * itemsize
+        if row_bytes == expected:
+            return np.frombuffer(data, dtype=np.uint8).reshape(height, width, channels).copy()
+        rows = np.frombuffer(data, dtype=np.uint8).reshape(height, row_bytes)
+        return rows[:, :expected].reshape(height, width, channels).copy()
+
+    if encoding == "rgb8":
+        return reshape(3)
+    if encoding in ("bgr8", "8uc3"):
+        return reshape(3)[..., ::-1].copy()
+    if encoding in ("mono8", "8uc1"):
+        return np.repeat(reshape(1), 3, axis=2)
+    if encoding == "bgra8":
+        return reshape(4)[..., [2, 1, 0]].copy()
+    if encoding == "rgba8":
+        return reshape(4)[..., :3].copy()
+    raise ValueError(f"Unsupported image encoding: {encoding}")
+
+
+def image_msg_to_rgb(msg: Any) -> np.ndarray:
+    return image_to_rgb(int(msg.height), int(msg.width), str(msg.encoding), int(msg.step), bytes(msg.data))
+
+
+def image_payload_to_rgb(payload: dict[str, Any]) -> np.ndarray:
+    return image_to_rgb(
+        int(payload["height"]),
+        int(payload["width"]),
+        str(payload["encoding"]),
+        int(payload["step"]),
+        bytes(payload["data"]),
+    )
+
+
+def pose_msg_to_array(msg: Any) -> np.ndarray:
+    return np.asarray([msg.x, msg.y, msg.z, msg.rx, msg.ry, msg.rz], dtype=np.float32)
+
+
+def format_pose(pose: np.ndarray) -> str:
+    return (
+        f"x={pose[0]:.6f}, y={pose[1]:.6f}, z={pose[2]:.6f}, "
+        f"rx={pose[3]:.6f}, ry={pose[4]:.6f}, rz={pose[5]:.6f}"
+    )
+
+
+def summarize_chunk(actions: np.ndarray) -> str:
+    if actions.ndim != 2 or actions.shape[1] != 6:
+        return f"invalid chunk shape={actions.shape}"
+    xyz_from_first = np.linalg.norm(actions[:, :3] - actions[[0], :3], axis=1)
+    xyz_step = np.linalg.norm(np.diff(actions[:, :3], axis=0), axis=1) if len(actions) > 1 else np.asarray([0.0])
+    xyz_span = actions[:, :3].max(axis=0) - actions[:, :3].min(axis=0)
+    rot_from_first = np.linalg.norm(actions[:, 3:] - actions[[0], 3:], axis=1)
+    return (
+        f"chunk_len={len(actions)}, "
+        f"first={format_pose(actions[0])}, last={format_pose(actions[-1])}, "
+        f"xyz_first_to_last={np.linalg.norm(actions[-1, :3] - actions[0, :3]) * 1000.0:.2f}mm, "
+        f"xyz_max_from_first={xyz_from_first.max() * 1000.0:.2f}mm, "
+        f"xyz_span=[{xyz_span[0] * 1000.0:.2f},{xyz_span[1] * 1000.0:.2f},{xyz_span[2] * 1000.0:.2f}]mm, "
+        f"xyz_step_mean/max={xyz_step.mean() * 1000.0:.2f}/{xyz_step.max() * 1000.0:.2f}mm, "
+        f"rot_max_from_first={rot_from_first.max():.5f}rad"
+    )
+
+
+def apply_target_delta_gain(target: np.ndarray, previous_target: np.ndarray, args: argparse.Namespace, runtime: dict[str, Any]) -> np.ndarray:
+    gain = float(args.target_delta_gain)
+    if gain == 1.0:
+        return target
+
+    anchor = runtime.get("target_delta_gain_anchor")
+    if anchor is None:
+        runtime["target_delta_gain_anchor"] = target.copy()
+        return target
+
+    adjusted = target.copy()
+    anchor_np = np.asarray(anchor, dtype=np.float32)
+    adjusted[:3] = anchor_np[:3] + gain * (target[:3] - anchor_np[:3])
+
+    max_step = float(args.max_amplified_step_m)
+    step = float(np.linalg.norm(adjusted[:3] - previous_target[:3]))
+    if max_step > 0.0 and step > max_step:
+        scale = max_step / step
+        adjusted[:3] = previous_target[:3] + (adjusted[:3] - previous_target[:3]) * scale
+        step = max_step
+
+    print(
+        "DEBUG target_delta_gain: "
+        f"gain={gain:.2f}, xyz_step_after={step * 1000.0:.2f}mm, "
+        f"target={format_pose(adjusted)}"
+    )
+    return adjusted
+
+
+class LiveRobotIO:
+    def __init__(self, args: argparse.Namespace, camera_names: list[str]):
+        bootstrap_local_ros_paths()
+        import rclpy
+        from common_interface.msg import TcpPos
+        from common_interface.srv import Move
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import Image
+        from std_srvs.srv import Trigger
+
+        if not rclpy.ok():
+            rclpy.init()
+        self.rclpy = rclpy
+        self.Move = Move
+        self.Trigger = Trigger
+        self.node = Node("act_brush_inference")
+        self.args = args
+        self.camera_names = camera_names
+        self.latest_pose: np.ndarray | None = None
+        self.latest_images: dict[str, np.ndarray] = {}
+
+        self.node.create_subscription(TcpPos, args.pose_topic, self._on_pose, 10)
+        self.node.create_subscription(Image, args.pool_topic, self._on_pool_image, qos_profile_sensor_data)
+        self.node.create_subscription(Image, args.scan_topic, self._on_scan_image, qos_profile_sensor_data)
+
+        self.move_client = self.node.create_client(Move, args.move_service)
+        self.capture_client = self.node.create_client(Trigger, args.capture_2d_service)
+
+    def _on_pose(self, msg: Any) -> None:
+        self.latest_pose = pose_msg_to_array(msg)
+
+    def _on_pool_image(self, msg: Any) -> None:
+        try:
+            self.latest_images["pool"] = image_msg_to_rgb(msg)
+        except ValueError as exc:
+            self.node.get_logger().warning(str(exc), throttle_duration_sec=5.0)
+
+    def _on_scan_image(self, msg: Any) -> None:
+        try:
+            self.latest_images["scan_2d"] = image_msg_to_rgb(msg)
+        except ValueError as exc:
+            self.node.get_logger().warning(str(exc), throttle_duration_sec=5.0)
+
+    def wait_for_ready(self) -> None:
+        if not self.args.target_zmq and self.args.execute and not self.move_client.wait_for_service(timeout_sec=self.args.service_timeout_sec):
+            raise RuntimeError(f"服务不可用: {self.args.move_service}")
+        if self.args.capture_scan and not self.capture_client.wait_for_service(timeout_sec=self.args.service_timeout_sec):
+            raise RuntimeError(f"服务不可用: {self.args.capture_2d_service}")
+        self.wait_for_observation(self.args.observation_timeout_sec)
+
+    def wait_for_observation(self, timeout_sec: float) -> None:
+        deadline = time.time() + timeout_sec
+        required = set(self.camera_names)
+        while time.time() < deadline:
+            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+            if self.latest_pose is not None and required.issubset(self.latest_images):
+                return
+        missing = sorted(required.difference(self.latest_images))
+        if self.latest_pose is None:
+            missing.append(self.args.pose_topic)
+        raise RuntimeError(f"等待实时观测超时，缺少: {', '.join(missing)}")
+
+    def trigger_scan_capture(self) -> None:
+        if not self.args.capture_scan:
+            return
+        future = self.capture_client.call_async(self.Trigger.Request())
+        self.rclpy.spin_until_future_complete(self.node, future, timeout_sec=self.args.capture_timeout_sec)
+        result = future.result()
+        if result is None:
+            raise RuntimeError(f"{self.args.capture_2d_service} 调用失败: {future.exception()}")
+        if not result.success:
+            raise RuntimeError(f"{self.args.capture_2d_service} 返回失败: {result.message}")
+
+    def build_image_tensor(self, device: torch.device) -> torch.Tensor:
+        tensors = []
+        for name in self.camera_names:
+            image = self.latest_images[name].transpose(2, 0, 1)
+            tensor = torch.from_numpy(image / 255.0).float().unsqueeze(0)
+            tensor = F.interpolate(
+                tensor,
+                size=(self.args.image_height, self.args.image_width),
+                mode="bilinear",
+                align_corners=False,
+            )
+            tensors.append(tensor)
+        return torch.cat(tensors, dim=0).unsqueeze(0).to(device)
+
+    def move_absolute(self, pose: np.ndarray) -> bool:
+        request = self.Move.Request()
+        request.a = float(pose[0])
+        request.b = float(pose[1])
+        request.c = float(pose[2])
+        request.d = float(pose[3])
+        request.e = float(pose[4])
+        request.f = float(pose[5])
+        request.block = bool(self.args.block)
+        request.name = ""
+        future = self.move_client.call_async(request)
+        self.rclpy.spin_until_future_complete(self.node, future, timeout_sec=self.args.move_timeout_sec)
+        if future.result() is None:
+            self.node.get_logger().error(f"运动命令失败: {future.exception()}")
+            return False
+        return True
+
+    def shutdown(self) -> None:
+        self.node.destroy_node()
+        if self.rclpy.ok():
+            self.rclpy.shutdown()
+
+
+class ZmqRobotIO:
+    def __init__(self, args: argparse.Namespace, camera_names: list[str]):
+        try:
+            import zmq
+        except ImportError as exc:
+            raise RuntimeError("缺少 pyzmq，请在 aloha 环境安装 pyzmq 后使用 --io_backend zmq") from exc
+        self.zmq = zmq
+        self.args = args
+        self.camera_names = camera_names
+        self.latest_pose: np.ndarray | None = None
+        self.latest_images: dict[str, np.ndarray] = {}
+        self.context = zmq.Context.instance()
+        self.socket = self.context.socket(zmq.REQ)
+        self.socket.setsockopt(zmq.LINGER, 0)
+        self.socket.setsockopt(zmq.RCVTIMEO, int(args.observation_timeout_sec * 1000))
+        self.socket.setsockopt(zmq.SNDTIMEO, int(args.observation_timeout_sec * 1000))
+        self.socket.connect(args.observation_zmq)
+
+    def wait_for_ready(self) -> None:
+        self.wait_for_observation(self.args.observation_timeout_sec)
+
+    def wait_for_observation(self, timeout_sec: float) -> None:
+        deadline = time.time() + timeout_sec
+        last_error = "unknown"
+        while time.time() < deadline:
+            try:
+                self.socket.send_json({"capture_scan": bool(self.args.capture_scan)})
+                response = self.socket.recv_pyobj()
+            except self.zmq.Again:
+                last_error = f"ZMQ observation timeout: {self.args.observation_zmq}"
+                continue
+            if not response.get("ok", False):
+                last_error = f"{response.get('code')}: {response.get('message')}"
+                time.sleep(0.05)
+                continue
+            self.latest_pose = np.asarray(response["pose"]["pose"], dtype=np.float32)
+            self.latest_images = {
+                name: image_payload_to_rgb(response["images"][name])
+                for name in self.camera_names
+            }
+            return
+        raise RuntimeError(f"等待 ZMQ observation 超时: {last_error}")
+
+    def trigger_scan_capture(self) -> None:
+        return
+
+    def build_image_tensor(self, device: torch.device) -> torch.Tensor:
+        tensors = []
+        for name in self.camera_names:
+            image = self.latest_images[name].transpose(2, 0, 1)
+            tensor = torch.from_numpy(image / 255.0).float().unsqueeze(0)
+            tensor = F.interpolate(
+                tensor,
+                size=(self.args.image_height, self.args.image_width),
+                mode="bilinear",
+                align_corners=False,
+            )
+            tensors.append(tensor)
+        return torch.cat(tensors, dim=0).unsqueeze(0).to(device)
+
+    def move_absolute(self, pose: np.ndarray) -> bool:
+        raise RuntimeError("ZMQ IO backend does not call /mov_jog directly; use --target_zmq")
+
+    def shutdown(self) -> None:
+        self.socket.close(linger=0)
+
+
+class ZmqTargetPublisher:
+    def __init__(self, endpoint: str, hwm: int):
+        try:
+            import zmq
+        except ImportError as exc:
+            raise RuntimeError("缺少 pyzmq，请在 aloha 环境安装 pyzmq 后使用 --target_zmq") from exc
+        self.zmq = zmq
+        self.context = zmq.Context.instance()
+        self.socket = self.context.socket(zmq.PUSH)
+        self.socket.setsockopt(zmq.SNDHWM, int(hwm))
+        self.socket.setsockopt(zmq.LINGER, 0)
+        self.socket.connect(endpoint)
+
+    def send_target(self, seq: int, pose: np.ndarray) -> None:
+        try:
+            self.socket.send_json(
+                {
+                    "version": 1,
+                    "seq": int(seq),
+                    "timestamp": time.time(),
+                    "target_type": "tcp_pose_abs",
+                    "pose": [float(value) for value in pose.tolist()],
+                },
+                flags=self.zmq.NOBLOCK,
+            )
+        except self.zmq.Again:
+            return
+
+    def close(self) -> None:
+        self.socket.close(linger=0)
+
+
+def build_policy_config(args: argparse.Namespace, camera_names: list[str], state_dim: int) -> dict[str, Any]:
+    if args.policy_class == "ACT":
+        return {
+            "lr": args.lr,
+            "num_queries": args.chunk_size,
+            "kl_weight": args.kl_weight,
+            "hidden_dim": args.hidden_dim,
+            "dim_feedforward": args.dim_feedforward,
+            "lr_backbone": args.lr_backbone,
+            "backbone": args.backbone,
+            "enc_layers": 4,
+            "dec_layers": 7,
+            "nheads": 8,
+            "camera_names": camera_names,
+            "state_dim": state_dim,
+        }
+    if args.policy_class == "CNNMLP":
+        return {
+            "lr": args.lr,
+            "lr_backbone": args.lr_backbone,
+            "backbone": args.backbone,
+            "num_queries": 1,
+            "camera_names": camera_names,
+            "state_dim": state_dim,
+        }
+    raise NotImplementedError(f"Unsupported policy class: {args.policy_class}")
+
+
+def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:
+    ckpt_path = Path(args.ckpt_dir) / args.ckpt_name
+    stats_path = Path(args.ckpt_dir) / "dataset_stats.pkl"
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"找不到 checkpoint: {ckpt_path}")
+    if not stats_path.is_file():
+        raise FileNotFoundError(f"找不到 dataset_stats.pkl: {stats_path}")
+
+    task_config = TASK_CONFIGS[args.task_name]
+    camera_names = task_config["camera_names"]
+    state_dim = int(task_config.get("state_dim", 14))
+    policy_config = build_policy_config(args, camera_names, state_dim)
+
+    policy = make_policy(args.policy_class, policy_config)
+    state_dict = torch.load(ckpt_path, map_location=device)
+    policy.load_state_dict(state_dict)
+    policy.to(device)
+    policy.eval()
+
+    with stats_path.open("rb") as handle:
+        stats = pickle.load(handle)
+    return policy, {"stats": stats, "camera_names": camera_names, "state_dim": state_dim, "policy_config": policy_config}
+
+
+def validate_target(current: np.ndarray, target: np.ndarray, args: argparse.Namespace) -> None:
+    if target.shape != (6,) or not np.all(np.isfinite(target)):
+        raise RuntimeError(f"模型输出非法: shape={target.shape}, target={target}")
+    xyz_step = float(np.linalg.norm(target[:3] - current[:3]))
+    rot_step = float(np.linalg.norm(target[3:] - current[3:]))
+    if args.allow_large_steps:
+        return
+    if xyz_step > args.max_step_m or rot_step > args.max_step_rad:
+        if args.target_zmq:
+            print(
+                "WARNING: 预测目标单步过大，交由安全节点过滤。"
+                f" xyz={xyz_step * 1000:.2f}mm, rot={rot_step:.5f}rad"
+            )
+            return
+        raise RuntimeError(
+            "预测目标单步过大，已中止。"
+            f" xyz={xyz_step * 1000:.2f}mm, rot={rot_step:.5f}rad；"
+            "确认安全后可增大阈值或添加 --allow-large-steps。"
+        )
+
+
+def infer_action(
+    policy: torch.nn.Module,
+    qpos: torch.Tensor,
+    image: torch.Tensor,
+    t: int,
+    args: argparse.Namespace,
+    runtime: dict[str, Any],
+) -> torch.Tensor:
+    if args.policy_class == "CNNMLP":
+        return policy(qpos, image)
+
+    query_frequency = runtime["query_frequency"]
+    if t % query_frequency == 0:
+        runtime["all_actions"] = policy(qpos, image)
+        runtime["last_forward_t"] = t
+
+    if not args.temporal_agg:
+        action_index = min(t % query_frequency + args.action_lookahead, runtime["all_actions"].shape[1] - 1)
+        return runtime["all_actions"][:, action_index]
+
+    all_time_actions = runtime["all_time_actions"]
+    num_queries = runtime["num_queries"]
+    all_actions = runtime["all_actions"]
+    all_time_actions[[t], t : t + num_queries] = all_actions
+    actions_for_curr_step = all_time_actions[:, t]
+    actions_populated = torch.all(actions_for_curr_step != 0, axis=1)
+    actions_for_curr_step = actions_for_curr_step[actions_populated]
+    weights = np.exp(-0.01 * np.arange(len(actions_for_curr_step)))
+    weights = weights / weights.sum()
+    weights_t = torch.from_numpy(weights).to(image.device).float().unsqueeze(dim=1)
+    return (actions_for_curr_step * weights_t).sum(dim=0, keepdim=True)
+
+
+def run(args: argparse.Namespace) -> int:
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("当前环境不可用 CUDA；请使用 --device cpu 或检查 CUDA。")
+
+    policy, meta = load_policy_and_stats(args, device)
+    stats = meta["stats"]
+    camera_names = meta["camera_names"]
+    state_dim = meta["state_dim"]
+    if state_dim != 6:
+        raise RuntimeError(f"当前脚本只执行 6D TCP pose 策略，但任务 state_dim={state_dim}")
+
+    qpos_mean = np.asarray(stats["qpos_mean"], dtype=np.float32)
+    qpos_std = np.asarray(stats["qpos_std"], dtype=np.float32)
+    action_mean = np.asarray(stats["action_mean"], dtype=np.float32)
+    action_std = np.asarray(stats["action_std"], dtype=np.float32)
+
+    if args.io_backend == "ros":
+        node = LiveRobotIO(args, camera_names)
+    else:
+        if not args.target_zmq:
+            raise RuntimeError("--io_backend zmq requires --target_zmq so inferred targets go through the safety filter")
+        node = ZmqRobotIO(args, camera_names)
+    target_publisher = ZmqTargetPublisher(args.target_zmq, args.zmq_hwm) if args.target_zmq else None
+    csv_handle = None
+    csv_writer = None
+    try:
+        if args.record_targets_csv:
+            csv_path = Path(args.record_targets_csv)
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            csv_handle = csv_path.open("w", newline="")
+            csv_writer = csv.writer(csv_handle)
+            csv_writer.writerow(["label", "x", "y", "z", "rx", "ry", "rz"])
+            print(f"记录 infer target CSV: {csv_path}")
+
+        node.wait_for_ready()
+        print(f"已加载策略: {Path(args.ckpt_dir) / args.ckpt_name}")
+        if target_publisher is not None:
+            execute_mode = f"ZMQ target stream -> {args.target_zmq}"
+        else:
+            execute_mode = "真实执行" if args.execute else "dry-run"
+        print(f"相机: {camera_names}; 执行模式: {execute_mode}")
+
+        query_frequency = meta["policy_config"]["num_queries"]
+        runtime: dict[str, Any] = {"query_frequency": query_frequency}
+        if args.temporal_agg:
+            runtime["query_frequency"] = 1
+            runtime["num_queries"] = query_frequency
+            runtime["all_time_actions"] = torch.zeros(
+                [args.max_timesteps, args.max_timesteps + query_frequency, state_dim],
+                device=device,
+            )
+
+        previous_target = node.latest_pose.copy()
+        with torch.inference_mode():
+            for t in range(args.max_timesteps):
+                node.trigger_scan_capture()
+                node.wait_for_observation(args.observation_timeout_sec)
+                current_pose = node.latest_pose.copy()
+                qpos_np = (current_pose - qpos_mean) / qpos_std
+                qpos = torch.from_numpy(qpos_np).float().to(device).unsqueeze(0)
+                image = node.build_image_tensor(device)
+
+                raw_action = infer_action(policy, qpos, image, t, args, runtime)
+                if args.debug_chunk and runtime.get("last_forward_t") == t:
+                    all_actions = runtime["all_actions"].detach().cpu().numpy()[0]
+                    denorm_actions = all_actions * action_std + action_mean
+                    print(f"[chunk @ step {t + 1:04d}] {summarize_chunk(denorm_actions)}")
+                action = raw_action.squeeze(0).detach().cpu().numpy()
+                target = action * action_std + action_mean
+                target = apply_target_delta_gain(target, previous_target, args, runtime)
+                validate_target(previous_target, target, args)
+
+                print(f"[{t + 1:04d}/{args.max_timesteps}] target {format_pose(target)}")
+                if csv_writer is not None:
+                    csv_writer.writerow([f"infer_{t + 1:04d}", *[float(value) for value in target.tolist()]])
+                    if csv_handle is not None:
+                        csv_handle.flush()
+                if target_publisher is not None:
+                    target_publisher.send_target(t + 1, target)
+                elif args.execute and not node.move_absolute(target):
+                    return 1
+                previous_target = target
+
+                if args.sleep_sec > 0:
+                    time.sleep(args.sleep_sec)
+        return 0
+    finally:
+        if target_publisher is not None:
+            target_publisher.close()
+        if csv_handle is not None:
+            csv_handle.close()
+        node.shutdown()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ACT brush policy real-robot inference")
+    parser.add_argument("--task_name", default="brush_tool_pose_2026_06_15")
+    parser.add_argument("--ckpt_dir", default="/mnt/data/lcx/act/ckpt/brush")
+    parser.add_argument("--ckpt_name", default="policy_best.ckpt")
+    parser.add_argument("--policy_class", default="ACT", choices=["ACT", "CNNMLP"])
+    parser.add_argument("--device", default="cuda")
+
+    parser.add_argument("--chunk_size", type=int, default=30)
+    parser.add_argument("--action_lookahead", type=int, default=0, help="非 temporal_agg 模式下，取 chunk 中更远的未来动作")
+    parser.add_argument("--kl_weight", type=int, default=10)
+    parser.add_argument("--hidden_dim", type=int, default=512)
+    parser.add_argument("--dim_feedforward", type=int, default=3200)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--lr_backbone", type=float, default=1e-5)
+    parser.add_argument("--backbone", default="resnet18")
+    parser.add_argument("--temporal_agg", action="store_true")
+
+    parser.add_argument("--io_backend", default="ros", choices=["ros", "zmq"])
+    parser.add_argument("--pose_topic", default="/tool_pos")
+    parser.add_argument("--pool_topic", default="/pool_camera/image_raw")
+    parser.add_argument("--scan_topic", default="/scan/image_raw")
+    parser.add_argument("--capture_2d_service", default="/capture_2d")
+    parser.add_argument("--observation_zmq", default="tcp://127.0.0.1:5554")
+    parser.add_argument("--move_service", default="/mov_jog")
+    parser.add_argument("--safe_mov_jog", default="/safe_mov_jog")
+    parser.add_argument("--target_zmq", default="", help="发送推理目标位姿到 ZMQ PUSH endpoint；设置后不直接调用 /mov_jog")
+    parser.add_argument("--zmq_hwm", type=int, default=1)
+    parser.add_argument("--capture_scan", action="store_true", help="每步推理前调用 /capture_2d 刷新 scan_2d 图像")
+
+    parser.add_argument("--image_width", type=int, default=320)
+    parser.add_argument("--image_height", type=int, default=256)
+    parser.add_argument("--max_timesteps", type=int, default=200)
+    parser.add_argument("--sleep_sec", type=float, default=DT)
+    parser.add_argument("--block", action="store_true", help="调用 /mov_jog 时等待单次运动完成")
+    parser.add_argument("--execute", action="store_true", help="真正发送 /mov_jog；不加时只打印预测目标")
+
+    parser.add_argument("--service_timeout_sec", type=float, default=10.0)
+    parser.add_argument("--observation_timeout_sec", type=float, default=5.0)
+    parser.add_argument("--capture_timeout_sec", type=float, default=2.0)
+    parser.add_argument("--move_timeout_sec", type=float, default=10.0)
+    parser.add_argument("--max_step_m", type=float, default=0.01)
+    parser.add_argument("--max_step_rad", type=float, default=0.05)
+    parser.add_argument("--allow_large_steps", action="store_true")
+    parser.add_argument("--debug_chunk", action="store_true", help="打印每次 ACT forward 的完整 action chunk 空间跨度")
+    parser.add_argument("--record_targets_csv", default="", help="把每步 infer target 记录成 run-inspection 可读取的 CSV")
+    parser.add_argument("--target_delta_gain", type=float, default=1.0, help="调试用：放大 target 相对第一步 target 的 xyz 偏移，不放大姿态")
+    parser.add_argument("--max_amplified_step_m", type=float, default=0.01, help="target_delta_gain 后允许的相邻 target 最大 xyz 步长；<=0 表示不限制")
+    return parser.parse_args()
+
+
+def main() -> int:
+    return run(parse_args())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
