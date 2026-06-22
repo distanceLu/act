@@ -1,19 +1,288 @@
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/sac/#sac_continuous_actionpy
 import os
 import random
+import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from pathlib import Path
+from types import SimpleNamespace
 
-import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-import tyro
-from torch.utils.tensorboard import SummaryWriter
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ModuleNotFoundError:
+    class SummaryWriter:
+        def __init__(self, *args, **kwargs):
+            pass
 
-from buffers import ReplayBuffer
+        def add_text(self, *args, **kwargs):
+            pass
+
+        def add_scalar(self, *args, **kwargs):
+            pass
+
+        def close(self):
+            pass
+
+try:
+    import tyro
+except ModuleNotFoundError:
+    import argparse
+
+    def _str_to_bool(value):
+        if isinstance(value, bool):
+            return value
+        value = value.lower()
+        if value in {"true", "1", "yes", "y"}:
+            return True
+        if value in {"false", "0", "no", "n"}:
+            return False
+        raise argparse.ArgumentTypeError(f"Invalid boolean value: {value}")
+
+    class _TyroFallback:
+        @staticmethod
+        def cli(args_cls):
+            parser = argparse.ArgumentParser()
+            for field in fields(args_cls):
+                default = field.default
+                option = f"--{field.name.replace('_', '-')}"
+                alias = f"--{field.name}"
+                kwargs = {"default": default}
+                if isinstance(default, bool):
+                    kwargs["type"] = _str_to_bool
+                elif default is None:
+                    kwargs["type"] = str
+                else:
+                    kwargs["type"] = type(default)
+                parser.add_argument(option, alias, **kwargs)
+            return args_cls(**vars(parser.parse_args()))
+
+    tyro = _TyroFallback()
+
+try:
+    import gymnasium as gym
+except ModuleNotFoundError:
+    class _Env:
+        metadata = {}
+
+        def reset(self, *, seed=None, options=None):
+            return None
+
+    class _Box:
+        def __init__(self, low, high, shape=None, dtype=np.float32):
+            self.low = np.asarray(low, dtype=dtype)
+            self.high = np.asarray(high, dtype=dtype)
+            self.shape = shape if shape is not None else self.low.shape
+            self.dtype = dtype
+            self.np_random = np.random.default_rng()
+
+            if self.low.shape == ():
+                self.low = np.full(self.shape, self.low, dtype=dtype)
+            if self.high.shape == ():
+                self.high = np.full(self.shape, self.high, dtype=dtype)
+
+        def seed(self, seed=None):
+            self.np_random = np.random.default_rng(seed)
+
+        def sample(self):
+            return self.np_random.uniform(self.low, self.high).astype(self.dtype)
+
+    class _RecordEpisodeStatistics:
+        def __init__(self, env):
+            self.env = env
+            self.action_space = env.action_space
+            self.observation_space = env.observation_space
+            self.return_so_far = 0.0
+            self.length_so_far = 0
+
+        def reset(self, **kwargs):
+            self.return_so_far = 0.0
+            self.length_so_far = 0
+            return self.env.reset(**kwargs)
+
+        def step(self, action):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            self.return_so_far += float(reward)
+            self.length_so_far += 1
+            if terminated or truncated:
+                info = dict(info)
+                info["episode"] = {"r": self.return_so_far, "l": self.length_so_far}
+            return obs, reward, terminated, truncated, info
+
+        def render(self):
+            return self.env.render()
+
+        def close(self):
+            return self.env.close()
+
+    class _RecordVideo:
+        def __init__(self, env, video_folder):
+            self.env = env
+            self.action_space = env.action_space
+            self.observation_space = env.observation_space
+
+        def reset(self, **kwargs):
+            return self.env.reset(**kwargs)
+
+        def step(self, action):
+            return self.env.step(action)
+
+        def render(self):
+            return self.env.render()
+
+        def close(self):
+            return self.env.close()
+
+    class _SyncVectorEnv:
+        def __init__(self, env_fns):
+            self.envs = [env_fn() for env_fn in env_fns]
+            self.num_envs = len(self.envs)
+            self.single_observation_space = self.envs[0].observation_space
+            self.single_action_space = self.envs[0].action_space
+
+        def reset(self, seed=None):
+            observations = []
+            for idx, env in enumerate(self.envs):
+                env_seed = None if seed is None else seed + idx
+                obs, _ = env.reset(seed=env_seed)
+                observations.append(obs)
+            return np.stack(observations), {}
+
+        def step(self, actions):
+            observations = []
+            rewards = []
+            terminations = []
+            truncations = []
+            final_infos = [None] * self.num_envs
+            final_observations = [None] * self.num_envs
+
+            for idx, (env, action) in enumerate(zip(self.envs, actions)):
+                obs, reward, terminated, truncated, info = env.step(action)
+                if terminated or truncated:
+                    final_infos[idx] = info
+                    final_observations[idx] = obs
+                    obs, _ = env.reset()
+
+                observations.append(obs)
+                rewards.append(reward)
+                terminations.append(terminated)
+                truncations.append(truncated)
+
+            infos = {}
+            if any(info is not None for info in final_infos):
+                infos["final_info"] = final_infos
+                infos["final_observation"] = final_observations
+
+            return (
+                np.stack(observations),
+                np.asarray(rewards, dtype=np.float32),
+                np.asarray(terminations, dtype=bool),
+                np.asarray(truncations, dtype=bool),
+                infos,
+            )
+
+        def close(self):
+            for env in self.envs:
+                env.close()
+
+    gym = SimpleNamespace(
+        Env=_Env,
+        spaces=SimpleNamespace(Box=_Box),
+        wrappers=SimpleNamespace(
+            RecordEpisodeStatistics=_RecordEpisodeStatistics,
+            RecordVideo=_RecordVideo,
+        ),
+        vector=SimpleNamespace(SyncVectorEnv=_SyncVectorEnv),
+    )
+
+try:
+    from cleanrl_utils.buffers import ReplayBuffer
+except ModuleNotFoundError:
+    class ReplayBuffer:
+        def __init__(
+            self,
+            buffer_size,
+            observation_space,
+            action_space,
+            device,
+            n_envs=1,
+            handle_timeout_termination=False,
+        ):
+            self.buffer_size = int(buffer_size)
+            self.n_envs = n_envs
+            self.device = device
+            self.pos = 0
+            self.full = False
+            self.observations = np.zeros(
+                (self.buffer_size, n_envs) + observation_space.shape,
+                dtype=np.float32,
+            )
+            self.next_observations = np.zeros_like(self.observations)
+            self.actions = np.zeros(
+                (self.buffer_size, n_envs) + action_space.shape,
+                dtype=np.float32,
+            )
+            self.rewards = np.zeros((self.buffer_size, n_envs), dtype=np.float32)
+            self.dones = np.zeros((self.buffer_size, n_envs), dtype=np.float32)
+
+        def add(self, obs, next_obs, actions, rewards, dones, infos):
+            self.observations[self.pos] = obs
+            self.next_observations[self.pos] = next_obs
+            self.actions[self.pos] = actions
+            self.rewards[self.pos] = rewards
+            self.dones[self.pos] = dones
+            self.pos = (self.pos + 1) % self.buffer_size
+            self.full = self.full or self.pos == 0
+
+        def sample(self, batch_size):
+            upper = self.buffer_size if self.full else self.pos
+            batch_indices = np.random.randint(0, upper, size=batch_size)
+            env_indices = np.random.randint(0, self.n_envs, size=batch_size)
+
+            return SimpleNamespace(
+                observations=torch.as_tensor(
+                    self.observations[batch_indices, env_indices],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                next_observations=torch.as_tensor(
+                    self.next_observations[batch_indices, env_indices],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                actions=torch.as_tensor(
+                    self.actions[batch_indices, env_indices],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                rewards=torch.as_tensor(
+                    self.rewards[batch_indices, env_indices],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                dones=torch.as_tensor(
+                    self.dones[batch_indices, env_indices],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+            )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+# sim_env renders camera observations even when the policy uses only state.
+# In headless terminals MuJoCo must select an offscreen backend before dm_control imports.
+if "MUJOCO_GL" not in os.environ and not os.environ.get("DISPLAY"):
+    os.environ["MUJOCO_GL"] = "egl"
+
+from constants import START_ARM_POSE
+from sim_env import BOX_POSE, make_sim_env
+from utils import sample_box_pose, sample_insertion_pose
 
 
 @dataclass
@@ -36,8 +305,8 @@ class Args:
     """whether to capture videos of the agent performances (check out `videos` folder)"""
 
     # Algorithm specific arguments
-    env_id: str = "Hopper-v4"
-    """the environment id of the task"""
+    env_id: str = "sim_transfer_cube"
+    """the sim_env task name; supported values include sim_transfer_cube and sim_insertion"""
     total_timesteps: int = 1000000
     """total timesteps of the experiments"""
     num_envs: int = 1
@@ -64,15 +333,110 @@ class Args:
     """Entropy regularization coefficient."""
     autotune: bool = True
     """automatic tuning of the entropy coefficient"""
+    episode_len: int = 400
+    """maximum rollout length per episode for sim_env"""
+    action_joint_delta: float = 0.25
+    """joint action range around START_ARM_POSE, in radians"""
 
 
-def make_env(env_id, seed, idx, capture_video, run_name):
-    def thunk():
-        if capture_video and idx == 0:
-            env = gym.make(env_id, render_mode="rgb_array")
-            env = gym.wrappers.RecordVideo(env, f"videos/{run_name}")
+class SimEnvGymWrapper(gym.Env):
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 50}
+
+    def __init__(self, task_name: str, episode_len: int, action_joint_delta: float, seed: int):
+        super().__init__()
+        self.task_name = task_name
+        self.episode_len = episode_len
+        self.action_joint_delta = action_joint_delta
+        self.rng = np.random.default_rng(seed)
+        self.step_count = 0
+        self.env = make_sim_env(task_name)
+
+        self.action_space = self._build_action_space(action_joint_delta)
+        self._set_object_pose()
+        ts = self.env.reset()
+        obs = self._flatten_observation(ts.observation)
+        self.observation_space = gym.spaces.Box(
+            low=-np.inf,
+            high=np.inf,
+            shape=obs.shape,
+            dtype=np.float32,
+        )
+
+    @staticmethod
+    def _build_action_space(action_joint_delta: float) -> gym.spaces.Box:
+        left_start = np.array(START_ARM_POSE[:6], dtype=np.float32)
+        right_start = np.array(START_ARM_POSE[8:14], dtype=np.float32)
+
+        low = np.zeros(14, dtype=np.float32)
+        high = np.zeros(14, dtype=np.float32)
+        low[:6] = left_start - action_joint_delta
+        high[:6] = left_start + action_joint_delta
+        low[6] = 0.0
+        high[6] = 1.0
+        low[7:13] = right_start - action_joint_delta
+        high[7:13] = right_start + action_joint_delta
+        low[13] = 0.0
+        high[13] = 1.0
+        return gym.spaces.Box(low=low, high=high, dtype=np.float32)
+
+    @staticmethod
+    def _flatten_observation(observation: dict) -> np.ndarray:
+        return np.concatenate(
+            [
+                np.asarray(observation["qpos"], dtype=np.float32),
+                np.asarray(observation["qvel"], dtype=np.float32),
+                np.asarray(observation["env_state"], dtype=np.float32),
+            ]
+        )
+
+    def _set_object_pose(self) -> None:
+        if "sim_transfer_cube" in self.task_name:
+            BOX_POSE[0] = sample_box_pose()
+        elif "sim_insertion" in self.task_name:
+            BOX_POSE[0] = np.concatenate(sample_insertion_pose())
         else:
-            env = gym.make(env_id)
+            raise ValueError(f"Unsupported sim_env task: {self.task_name}")
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+            self.action_space.seed(seed)
+
+        self._set_object_pose()
+        self.step_count = 0
+        ts = self.env.reset()
+        return self._flatten_observation(ts.observation), {}
+
+    def step(self, action):
+        self.step_count += 1
+        action = np.asarray(action, dtype=np.float32)
+        ts = self.env.step(action)
+
+        obs = self._flatten_observation(ts.observation)
+        reward = float(ts.reward)
+        terminated = bool(ts.last())
+        truncated = self.step_count >= self.episode_len
+        info = {"is_success": reward >= self.env.task.max_reward}
+        return obs, reward, terminated, truncated, info
+
+    def render(self):
+        return self.env._physics.render(height=480, width=640, camera_id="angle")
+
+    def close(self):
+        pass
+
+
+def make_env(env_id, seed, idx, capture_video, run_name, episode_len, action_joint_delta):
+    def thunk():
+        env = SimEnvGymWrapper(
+            task_name=env_id,
+            episode_len=episode_len,
+            action_joint_delta=action_joint_delta,
+            seed=seed,
+        )
+        if capture_video and idx == 0:
+            env = gym.wrappers.RecordVideo(env, f"videos/{run_name}")
         env = gym.wrappers.RecordEpisodeStatistics(env)
         env.action_space.seed(seed)
         return env
@@ -183,7 +547,18 @@ if __name__ == "__main__":
 
     # env setup
     envs = gym.vector.SyncVectorEnv(
-        [make_env(args.env_id, args.seed + i, i, args.capture_video, run_name) for i in range(args.num_envs)]
+        [
+            make_env(
+                args.env_id,
+                args.seed + i,
+                i,
+                args.capture_video,
+                run_name,
+                args.episode_len,
+                args.action_joint_delta,
+            )
+            for i in range(args.num_envs)
+        ]
     )
     assert isinstance(envs.single_action_space, gym.spaces.Box), "only continuous action space is supported"
 
