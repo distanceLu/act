@@ -72,13 +72,40 @@ To train ACT:
     # Transfer Cube task
     python3 imitate_episodes.py \
     --task_name sim_transfer_cube_scripted \
-    --ckpt_dir '/media/shugen/Elements SE/ckpt' \
-    --policy_class ACT --kl_weight 10 --chunk_size 100 --hidden_dim 512 --batch_size 8 --dim_feedforward 3200 \
+    --ckpt_dir '/media/shugen/LcxDisk/checkpoint' \
+    --policy_class ACT --kl_weight 10 --chunk_size 100 --hidden_dim 512 --batch_size 32 --dim_feedforward 3200 \
     --num_epochs 2000  --lr 1e-5 \
     --seed 0
 
+To train SAC continuous action (uses ACT architecture: ResNet18 + Transformer encoder-decoder with image observations):
 
-To evaluate the policy, run the same command but add ``--eval``. This loads the best validation checkpoint.
+    conda activate aloha
+    python rl/sac_continuous_action.py --ckpt_dir '/media/shugen/LcxDisk/checkpoint'
+
+To pre-load an ACT policy checkpoint and continue training with SAC:
+
+    python rl/sac_continuous_action.py \
+    --ckpt_dir '/media/shugen/LcxDisk/checkpoint/rl' \
+    --load_checkpoint '/media/shugen/LcxDisk/checkpoint/policy_best.ckpt'
+
+The ACT checkpoint only contains policy (DETRVAE) weights. Compatible weights (backbone, transformer, action_head) are loaded into the SAC actor, while Q-networks receive backbone weights only. Missing keys (e.g. log-std head) are randomly initialised.
+
+Checkpoints are saved to ``--ckpt_dir`` during training every ``--save_frequency`` timesteps (default 10000). A final checkpoint is saved at the end of training.
+
+To evaluate a trained SAC checkpoint:
+
+    python rl/sac_continuous_action.py --eval --load_checkpoint '/media/shugen/LcxDisk/checkpoint/sac_final_seed_1.ckpt'
+
+Key SAC/ACT hyperparameters:
+
+- ``--hidden_dim``: Transformer hidden dimension (default 512)
+- ``--enc_layers`` / ``--dec_layers``: Encoder/decoder layers (default 4/7)
+- ``--chunk_size``: Number of action queries (default 100; SAC uses only the first)
+- ``--lr_backbone``: Learning rate for ResNet18 backbone (default 1e-5)
+- ``--buffer_size``: Replay buffer size (default 1000; ~7 GB RAM due to 480×640 image observations)
+
+
+To evaluate the ACT policy, run the same command but add ``--eval``. This loads the best validation checkpoint.
 The success rate should be around 90% for transfer cube, and around 50% for insertion.
 To enable temporal ensembling, add flag ``--temporal_agg``.
 Videos will be saved to ``<ckpt_dir>`` for each rollout.
