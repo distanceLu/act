@@ -39,8 +39,9 @@ TASK_CONFIGS = {
 
 SIM_TASK_CONFIGS = {
     'sim_transfer_cube_scripted':{
-        'dataset_dir': '/media/shugen/Elements SE/episodes',
-        'num_episodes': 50,
+        'dataset_dir': '/media/shugen/LcxDisk/episodes',
+        # episode_35.hdf5 is truncated on this disk, and episode_36+ are missing.
+        'num_episodes': 35,
         'episode_len': 400,
         'state_dim': 14,
         'camera_names': ['top']
