@@ -39,7 +39,7 @@ TASK_CONFIGS = {
 
 SIM_TASK_CONFIGS = {
     'sim_transfer_cube_scripted':{
-        'dataset_dir': '/mnt/data/lcx/act/data',
+        'dataset_dir': '/media/shugen/Elements SE/episodes',
         'num_episodes': 50,
         'episode_len': 400,
         'state_dim': 14,

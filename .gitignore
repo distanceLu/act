@@ -141,3 +141,6 @@ dmypy.json
 test/
 ckpt/
 runs/
+
+#data
+episodes/
