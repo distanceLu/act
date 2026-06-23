@@ -5,6 +5,7 @@
 用法示例:
   python rl/eval_act_policy.py \
       --ckpt_dir /media/shugen/LcxDisk/checkpoint \
+      --ckpt_name policy_epoch_500_seed_0.ckpt \
       --task_name sim_transfer_cube_scripted \
       --num_rollouts 50 \
       --chunk_size 100 --hidden_dim 512 --dim_feedforward 3200 \
@@ -134,6 +135,7 @@ def main():
     # --- Rollout 评估 ---
     episode_returns = []
     highest_rewards = []
+    episode_steps = []
     total_success = 0
 
     print(f"\n{'='*60}")
@@ -196,7 +198,9 @@ def main():
                 ts = env.step(action)
                 rewards.append(float(ts.reward))
 
-                if ts.last():
+                terminated = ts.last()
+                truncated = (t + 1) >= max_timesteps
+                if terminated or truncated:
                     break
 
         rewards_arr = np.array(rewards)
@@ -208,11 +212,19 @@ def main():
 
         episode_returns.append(episode_return)
         highest_rewards.append(episode_highest)
+        episode_steps.append(len(rewards))
+        completed_rollouts = rollout_id + 1
+        running_success_rate = total_success / completed_rollouts
+        running_avg_return = float(np.mean(episode_returns))
+        running_avg_steps = float(np.mean(episode_steps))
 
         print(
-            f"  Rollout {rollout_id+1:3d}/{args.num_rollouts} | "
+            f"  Rollout {completed_rollouts:3d}/{args.num_rollouts} | "
             f"return={episode_return:7.1f}  max_reward={episode_highest:.0f}/{env_max_reward}  "
-            f"success={'YES' if is_success else 'NO '}  steps={len(rewards)}"
+            f"success={'YES' if is_success else 'NO '}  steps={len(rewards)}  "
+            f"cum_success={running_success_rate*100:5.1f}% "
+            f"({total_success}/{completed_rollouts})  avg_return={running_avg_return:7.1f}  "
+            f"avg_steps={running_avg_steps:6.1f}"
         )
 
     elapsed = time.time() - t_start
@@ -220,12 +232,14 @@ def main():
     # --- 汇总结果 ---
     success_rate = total_success / args.num_rollouts
     avg_return = np.mean(episode_returns)
+    avg_steps = np.mean(episode_steps)
 
     print(f"\n{'='*60}")
     print(f"  Results Summary")
     print(f"{'='*60}")
     print(f"  Success rate:  {total_success}/{args.num_rollouts} = {success_rate*100:.1f}%")
     print(f"  Average return: {avg_return:.1f}")
+    print(f"  Average steps:  {avg_steps:.1f}")
     print(f"  Elapsed: {elapsed:.1f}s ({args.num_rollouts/(elapsed+1e-6):.2f} rollouts/s)")
 
     # 分等级统计
@@ -242,8 +256,10 @@ def main():
         f.write(f"Num rollouts: {args.num_rollouts}\n\n")
         f.write(f"Success rate: {success_rate*100:.1f}%\n")
         f.write(f"Average return: {avg_return:.1f}\n")
+        f.write(f"Average steps: {avg_steps:.1f}\n")
         f.write(f"Highest rewards: {highest_rewards}\n")
         f.write(f"Episode returns: {episode_returns}\n")
+        f.write(f"Episode steps: {episode_steps}\n")
     print(f"\n  Results saved to: {result_path}")
 
 

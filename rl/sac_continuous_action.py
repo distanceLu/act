@@ -1,5 +1,6 @@
 # docs and experiment results can be found at https://docs.cleanrl.dev/rl-algorithms/sac/#sac_continuous_actionpy
 import argparse
+from collections import deque
 import os
 import random
 import sys
@@ -331,6 +332,8 @@ class Args:
     """the batch size of sample from the reply memory"""
     learning_starts: int = 1000
     """timestep to start learning"""
+    train_period: int = 1
+    """train once every train_period * act_infer_interval environment steps after learning_starts"""
     policy_lr: float = 3e-4
     """the learning rate of the policy network optimizer"""
     q_lr: float = 1e-3
@@ -359,6 +362,8 @@ class Args:
     """save checkpoint every N timesteps during training (<=0 to disable)"""
     num_eval_episodes: int = 10
     """number of evaluation episodes"""
+    episode_stats_window: int = 20
+    """number of recent completed episodes used for training log window stats"""
 
     # ACT model architecture arguments
     hidden_dim: int = 512
@@ -373,11 +378,13 @@ class Args:
     """transformer feedforward dimension"""
     chunk_size: int = 100
     """number of action queries (chunk_size)"""
+    act_infer_interval: int = 30
+    """steps to execute from each ACT chunk before re-querying during ACT checkpoint rollout"""
     backbone: str = "resnet18"
     """image backbone name"""
     lr_backbone: float = 1e-5
     """learning rate for backbone parameters"""
-    dropout: float = 0.1
+    dropout: float = 0.0
     """transformer dropout rate"""
     image_height: int = 480
     """camera image height"""
@@ -529,7 +536,8 @@ def _split_obs(obs_tensor, image_height, image_width):
     expected input format (camera dimension indexed by ``image[:, cam_id]``).
     """
     state = obs_tensor[:, :STATE_DIM]
-    image_flat = obs_tensor[:, STATE_DIM:]
+    image_size = 3 * image_height * image_width
+    image_flat = obs_tensor[:, -image_size:]
     image = image_flat.view(-1, 3, image_height, image_width).unsqueeze(1)
     return state, image
 
@@ -836,33 +844,36 @@ def _unwrap_vector_env(envs):
 
 
 def _select_act_chunk_actions(actor, obs, device, image_height, image_width,
-                              chunk_cache, chunk_offsets):
-    """Select deterministic ACT chunk actions like eval_act_policy.py."""
+                              chunk_cache, chunk_offsets, infer_interval):
+    """Select ACT actions, re-querying after infer_interval chunk steps."""
     num_envs = obs.shape[0]
     num_queries = actor.policy.model.num_queries
     action_dim = actor.action_scale.numel()
+    rollout_horizon = min(max(1, infer_interval), num_queries)
+
     if chunk_cache is None:
         chunk_cache = torch.empty(
             (num_envs, num_queries, action_dim), dtype=torch.float32, device=device)
-        chunk_offsets = np.zeros(num_envs, dtype=np.int64)
+        chunk_offsets = np.full(num_envs, rollout_horizon, dtype=np.int64)
 
-    need_query = chunk_offsets == 0
+    need_query = chunk_offsets >= rollout_horizon
     if np.any(need_query):
         obs_t = torch.as_tensor(obs[need_query], dtype=torch.float32, device=device)
         state, image = _split_obs(obs_t, image_height, image_width)
         query_indices = torch.as_tensor(np.flatnonzero(need_query), device=device)
         with torch.no_grad():
             chunk_cache[query_indices] = actor.get_act_chunk(state, image)
+        chunk_offsets[need_query] = 0
 
     env_indices = torch.arange(num_envs, device=device)
     offset_indices = torch.as_tensor(chunk_offsets, dtype=torch.long, device=device)
     actions = chunk_cache[env_indices, offset_indices].detach().cpu().numpy()
-    chunk_offsets = (chunk_offsets + 1) % num_queries
+    chunk_offsets = chunk_offsets + 1
     return actions, chunk_cache, chunk_offsets
 
 
 def evaluate_policy(actor, envs, device, num_episodes, episode_len,
-                    image_height, image_width):
+                    image_height, image_width, act_infer_interval):
     """Run evaluation rollouts and report success rate and average return."""
     actor.eval()
     successes, returns = [], []
@@ -877,7 +888,7 @@ def evaluate_policy(actor, envs, device, num_episodes, episode_len,
             if actor._has_action_stats:
                 actions, chunk_cache, chunk_offsets = _select_act_chunk_actions(
                     actor, obs, device, image_height, image_width,
-                    chunk_cache, chunk_offsets)
+                    chunk_cache, chunk_offsets, act_infer_interval)
             else:
                 obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
                 state, image = _split_obs(obs_t, image_height, image_width)
@@ -1049,7 +1060,7 @@ if __name__ == "__main__":
         if not args.load_checkpoint:
             raise ValueError("--eval requires --load_checkpoint to be set")
         evaluate_policy(actor, envs, device, args.num_eval_episodes, args.episode_len,
-                        args.image_height, args.image_width)
+                        args.image_height, args.image_width, args.act_infer_interval)
         envs.close()
         writer.close()
         exit()
@@ -1057,11 +1068,16 @@ if __name__ == "__main__":
     # TRY NOT TO MODIFY: start the game
     obs, _ = envs.reset(seed=args.seed)
     # When an ACT checkpoint and dataset_stats.pkl are loaded, collect warmup
-    # trajectories with the same deterministic chunk rollout as eval_act_policy.py.
+    # trajectories by re-querying ACT every act_infer_interval steps.
     use_act_checkpoint_policy = args.load_checkpoint is not None and actor._has_action_stats
     act_chunk_cache, act_chunk_offsets = None, None
     episode_highest_rewards = np.zeros(args.num_envs, dtype=np.float32)
     env_max_reward = _unwrap_vector_env(envs).max_reward
+    episode_stats_window = max(1, args.episode_stats_window)
+    episode_return_window = deque(maxlen=episode_stats_window)
+    episode_success_window = deque(maxlen=episode_stats_window)
+    episode_length_window = deque(maxlen=episode_stats_window)
+    train_interval = max(1, args.train_period) * max(1, args.act_infer_interval)
     for global_step in range(args.total_timesteps):
         # ALGO LOGIC: put action logic here
         if global_step < args.learning_starts and not use_act_checkpoint_policy:
@@ -1070,7 +1086,7 @@ if __name__ == "__main__":
             actor.eval()
             actions, act_chunk_cache, act_chunk_offsets = _select_act_chunk_actions(
                 actor, obs, device, args.image_height, args.image_width,
-                act_chunk_cache, act_chunk_offsets)
+                act_chunk_cache, act_chunk_offsets, args.act_infer_interval)
             actor.train()
         else:
             obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
@@ -1080,6 +1096,7 @@ if __name__ == "__main__":
 
         # TRY NOT TO MODIFY: execute the game and log data.
         next_obs, rewards, terminations, truncations, infos = envs.step(actions)
+        env_step = global_step + 1
         episode_highest_rewards = np.maximum(episode_highest_rewards, rewards)
 
         # TRY NOT TO MODIFY: record rewards for plotting purposes
@@ -1087,11 +1104,27 @@ if __name__ == "__main__":
             for idx, info in enumerate(infos["final_info"]):
                 if info is not None:
                     highest_reward = float(episode_highest_rewards[idx])
+                    episodic_return = float(info["episode"]["r"])
+                    episodic_length = int(info["episode"]["l"])
                     is_success = highest_reward >= env_max_reward
-                    print(f"global_step={global_step}, episodic_return={info['episode']['r']}, "
-                          f"max_reward={highest_reward:.0f}/{env_max_reward}, success={is_success}")
-                    writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
-                    writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
+                    episode_return_window.append(episodic_return)
+                    episode_success_window.append(float(is_success))
+                    episode_length_window.append(episodic_length)
+                    window_count = len(episode_return_window)
+                    window_success_count = int(sum(episode_success_window))
+                    window_success_rate = window_success_count / window_count
+                    window_avg_return = sum(episode_return_window) / window_count
+                    window_avg_length = sum(episode_length_window) / window_count
+                    print(f"global_step={global_step}, episodic_return={episodic_return:.1f}, "
+                          f"max_reward={highest_reward:.0f}/{env_max_reward}, success={is_success}, "
+                          f"window={window_count}, win_success={window_success_rate:.1%} "
+                          f"({window_success_count}/{window_count}), "
+                          f"win_return={window_avg_return:.1f}, win_len={window_avg_length:.1f}")
+                    writer.add_scalar("charts/episodic_return", episodic_return, global_step)
+                    writer.add_scalar("charts/episodic_length", episodic_length, global_step)
+                    writer.add_scalar("charts/window_success_rate", window_success_rate, global_step)
+                    writer.add_scalar("charts/window_avg_return", window_avg_return, global_step)
+                    writer.add_scalar("charts/window_avg_length", window_avg_length, global_step)
                     writer.add_scalar("charts/episode_success", float(is_success), global_step)
                     writer.add_scalar("charts/episode_highest_reward", highest_reward, global_step)
                     episode_highest_rewards[idx] = 0.0
@@ -1115,7 +1148,8 @@ if __name__ == "__main__":
             save_checkpoint(ckpt_path, actor, qf1, qf2, qf1_target, qf2_target, global_step, log_alpha=log_alpha)
 
         # ALGO LOGIC: training.
-        if global_step > args.learning_starts:
+        should_train = env_step > args.learning_starts and env_step % train_interval == 0
+        if should_train:
             data = rb.sample(args.batch_size)
             # Split observations into state + image
             obs_state, obs_image = _split_obs(data.observations, args.image_height, args.image_width)
