@@ -86,7 +86,7 @@ To pre-load an ACT policy checkpoint and continue training with SAC:
 
     python rl/sac_continuous_action.py \
     --ckpt_dir '/media/shugen/LcxDisk/checkpoint/rl' \
-    --load_checkpoint '/media/shugen/LcxDisk/checkpoint/policy_epoch_1900_seed_0.ckpt'
+    --load_checkpoint '/media/shugen/LcxDisk/checkpoint/policy_epoch_1000_seed_0.ckpt'
 
 The ACT checkpoint only contains policy (DETRVAE) weights. Compatible weights (backbone, transformer, action_head) are loaded into the SAC actor, while Q-networks receive backbone weights only. Missing keys (e.g. log-std head) are randomly initialised.
 
