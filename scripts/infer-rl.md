@@ -191,7 +191,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
   --pose-topic /tool_pos \
   --real-service /mov_jog \
   --zmq-bind tcp://127.0.0.1:5555 \
-  --max-step-m 0.011 \
+  --max-step-m 0.06 \
   --max-target-age-sec 2.0 \
   --block \
   --dry-run
@@ -226,6 +226,38 @@ bash scripts/run_infer_brush_robot.sh \
   --record_targets_csv /tmp/infer_targets_gain10.csv
 ```
 
+运行 `scripts/run_infer_brush_robot.sh` 时，脚本会默认同时启动工控机 USB 相机的纸张 ArUco 数据采集。采集结果按训练数据格式保存到：
+
+```text
+/home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
+  camera_paper_aruco/        原始纸张相机图像
+  paper_state/
+    paper_aruco_pose.csv     每张图对应的检测状态
+  paper_aruco_meta.json      采集参数
+```
+
+`camera_paper_aruco` 的图片文件名格式与熔池相机、3D 相机 2D 图一致：
+
+```text
+当天微秒时间戳.计数.jpg
+```
+
+如果本次 infer 不需要纸张相机采集，可以关闭：
+
+```bash
+PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh ...
+```
+
+常用可调参数：
+
+```bash
+PAPER_ARUCO_DEVICE=/dev/video0
+PAPER_ARUCO_HZ=2.0
+PAPER_ARUCO_WIDTH=3840
+PAPER_ARUCO_HEIGHT=2160
+PAPER_ARUCO_WARMUP_FRAMES=30
+```
+
 如果安全盒子显示：
 
 ```text
@@ -258,7 +290,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
   --pose-topic /tool_pos \
   --real-service /mov_jog \
   --zmq-bind tcp://127.0.0.1:5555 \
-  --max-step-m 0.011 \
+  --max-step-m 0.06 \
   --max-target-age-sec 2.0 \
   --block
 ```
@@ -283,7 +315,7 @@ bash scripts/run_infer_brush_robot.sh \
   --record_targets_csv /tmp/infer_targets_gain10_real.csv
 ```
 
-确认机械臂运动安全、方向合理、位移可见后，再把 `--max_timesteps` 增加到 `50` 或更多。
+确认机械臂运动安全、方向合理、位移可见后，再把 `--max_timesteps` 增加到 `100（一般五十步足够完成一次运行）` 或更多。
 
 ## 8. 关于 target_delta_gain
 
