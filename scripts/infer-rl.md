@@ -1,6 +1,187 @@
-# ACT 实机 Infer 最终流程
+# ACT 三目训练与实机 Infer 流程
 
-本文档记录当前已经跑通的 ACT 实机推理流程。核心原则是：
+本文档记录当前已经跑通的三目（熔池 + 3D 2D + 纸面 ArUco）训练链路，以及实机推理链路。
+
+```text
+三目训练：采集 -> HDF5 转换 -> ACT 训练 -> 前向测试
+实机 Infer：ROS 观测桥 -> infer -> 安全盒 -> /mov_jog
+```
+
+权重路径约定：
+
+```text
+代码仓内软链接（便于脚本默认引用）：
+  act/scripts/__pycache__/brush_policy       -> 外置硬盘旧版/双目标权重
+  act/scripts/__pycache__/brush_policy_3cam  -> 外置硬盘三目权重（当前默认）
+
+外置硬盘真实 checkpoint：
+  /media/shugen/LcxDisk/checkpoint/brush_policy
+  /media/shugen/LcxDisk/checkpoint/brush_policy_3cam
+
+HDF5 数据集（外置硬盘）：
+  /media/shugen/LcxDisk/yanjie/act/brush_hdf5/YYYY-MM-DD/
+```
+
+如需切换权重目录，统一使用环境变量：
+
+```bash
+export BRUSH_CKPT_DIR=/home/shugen/yanjie/act/scripts/__pycache__/brush_policy
+# 或指向硬盘绝对路径
+export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
+```
+
+---
+
+## A. 三目训练流程
+
+三目输入为 `pool`（熔池）、`scan_2d`（3D 无激光 2D）、`paper_aruco`（纸面 USB 相机）。状态与动作均为 6 维 TCP 位姿 `(x, y, z, rx, ry, rz)`。
+
+### A.1 一键采集训练数据
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh
+```
+
+进入 tmux `session` 窗口，看到 `>>>` 后：
+
+```text
+s    # 开始单条采集
+x    # 停止并查看 pool / 3d_2d / paper_aruco 计数
+r    # 多轮自动采集（例如连续 10 条）
+```
+
+每轮数据保存到：
+
+```text
+/home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
+  camera_pool/           熔池图
+  camera_3d_2d/          3D 无激光 2D 图
+  camera_paper_aruco/    纸面相机图
+  paper_state/paper_aruco_pose.csv
+  robot_state/tool_pose.csv
+  session_meta.json
+```
+
+采集质量快速检查：停止一轮后，`3d_2d / pool` 比例应约 **0.30**，且 `3d_2d_fail=0`。若 `3d_2d=0`、`3d_2d_fail` 很高或比例明显偏低，先排查 3D 相机（见 B.10），不要直接用于训练。
+
+`training_data_collect.py` 已改为优先使用 **`/capture_2d_image` 无投影取图服务**：驱动直接把 `Capture2D` 图像放进服务响应，采集端不再依赖 `/scan/image_raw` 新帧，也不会调用 `/scan_3d` 打开扫描光。
+
+ROS 诊断命令前必须设置：
+
+```bash
+export ROS_DOMAIN_ID=9
+```
+
+### A.2 原始数据转 ACT HDF5
+
+```bash
+cd /home/shugen/yanjie/act
+conda activate aloha
+
+python3 scripts/convert_brush_data_to_act_hdf5.py \
+  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23 \
+  --out_dir /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23 \
+  --overwrite
+```
+
+转换完成后检查：
+
+```text
+/media/shugen/LcxDisk/yanjie/act/brush_hdf5/YYYY-MM-DD/
+  episode_0.hdf5 ... episode_N.hdf5
+  manifest.csv
+  quality_report.csv
+  metadata.json
+```
+
+`metadata.json` 中应包含：
+
+```json
+"camera_names": ["pool", "scan_2d", "paper_aruco"]
+```
+
+若某条 session 的 `3d_2d_jpg` 过低或为 0，建议从 `--raw_dir` 中剔除该 session 后重新转换。
+
+### A.3 更新训练配置
+
+编辑 `act/constants.py`：
+
+```python
+BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-23'
+BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23'
+
+'brush_tool_pose_2026_06_15': {
+    'dataset_dir': BRUSH_HDF5_DATA_DIR,
+    'num_episodes': N,   # 与 episode_*.hdf5 数量一致
+    'camera_names': ['pool', 'scan_2d', 'paper_aruco'],
+    'state_dim': 6,
+    ...
+}
+```
+
+### A.4 训练三目 ACT 模型
+
+默认使用三目权重软链接 `scripts/__pycache__/brush_policy_3cam`（指向外置硬盘）：
+
+```bash
+cd /home/shugen/yanjie/act
+conda activate aloha
+
+bash scripts/run_train_brush.sh
+```
+
+训练参数（脚本内已配置）：
+
+```text
+task_name:   brush_tool_pose_2026_06_15
+policy:      ACT
+chunk_size:  30
+num_epochs:  2000
+save_every:  500
+```
+
+checkpoint 会写入外置硬盘目录（通过软链接访问）：
+
+```text
+policy_best.ckpt
+policy_last.ckpt
+policy_epoch_*_seed_0.ckpt
+dataset_stats.pkl
+train_val_*.png
+```
+
+### A.5 训练后前向测试
+
+```bash
+cd /home/shugen/yanjie/act
+conda activate aloha
+
+bash scripts/run_test_forward_brush.sh
+```
+
+确认脚本能从 `scripts/__pycache__/brush_policy_3cam/policy_best.ckpt` 正常加载，且随机输入前向不报错。
+
+### A.6 新建权重软链接（可选）
+
+若在外置硬盘新建了 checkpoint 目录，在代码仓创建软链接即可：
+
+```bash
+ln -sfn /media/shugen/LcxDisk/checkpoint/brush_policy_3cam \
+  /home/shugen/yanjie/act/scripts/__pycache__/brush_policy_3cam
+```
+
+旧版双目标模型：
+
+```bash
+ln -sfn /media/shugen/LcxDisk/checkpoint/brush_policy \
+  /home/shugen/yanjie/act/scripts/__pycache__/brush_policy
+```
+
+---
+
+## B. 实机 Infer 流程
+
+实机推理核心原则：
 
 ```text
 infer 只负责推理
@@ -8,7 +189,7 @@ workspace_safety.py 负责安全过滤和执行 /mov_jog
 ROS2 节点和 ACT infer 分开运行，避免 Python 版本冲突
 ```
 
-## 0. 当前架构
+### B.0 当前架构
 
 ```text
 ACT / aloha / Python 3.8
@@ -48,7 +229,7 @@ ROS2 Jazzy / system Python 3.12
 conda deactivate
 ```
 
-## 1. 启动机器人驱动
+## B.1 启动机器人驱动
 
 新开 ROS2 终端：
 
@@ -95,7 +276,7 @@ source install/local_setup.bash
 
 如果刚改过 `robot_driver_bridge_node.cpp` 里的 `quit_distance_m`，也需要重新编译 `welding_runtime`。
 
-## 2. 启动 3D 相机
+## B.2 启动 3D 相机
 
 新开 ROS2 终端：
 
@@ -118,7 +299,7 @@ Capture2D image published
 
 当前已经验证过：直接使用 `/capture_2d` 比通过 `/camera_capture/capture_once_3d_2d` 包装服务更稳定。因此实机 infer 流程使用 `/capture_2d`。
 
-## 3. 启动熔池相机
+## B.3 启动熔池相机
 
 新开 ROS2 终端：
 
@@ -138,7 +319,7 @@ ros2 launch welding_pool_camera_driver pool_camera.launch.py
 pool camera node ready
 ```
 
-## 4. 启动 Observation Bridge
+## B.4 启动 Observation Bridge
 
 新开 ROS2 终端：
 
@@ -171,9 +352,9 @@ python3 scripts/robot_observation_bridge.py \
 MISSING_OBSERVATION: pose
 ```
 
-说明缺 `/tool_pos`，回到第 1 步检查机器人驱动。
+说明缺 `/tool_pos`，回到 B.1 检查机器人驱动。
 
-## 5. 启动安全盒子 Dry-Run
+## B.5 启动安全盒子 Dry-Run
 
 先用 dry-run 验证安全过滤，不让机械臂运动。
 
@@ -204,7 +385,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
 - `--max-step-m 0.011` 对应最大单步约 `11 mm`，用于配合 `--max_amplified_step_m 0.01`。
 - 每次重新跑 infer 前，建议重启安全盒子，避免旧 `seq` 导致 `OLD_SEQ`。
 
-## 6. 运行 Infer Dry-Run
+## B.6 运行 Infer Dry-Run
 
 新开 ACT 终端：
 
@@ -212,6 +393,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
 cd /home/shugen/yanjie/act
 conda activate aloha
 
+# 默认加载 scripts/__pycache__/brush_policy_3cam（三目权重软链接）
 bash scripts/run_infer_brush_robot.sh \
   --io_backend zmq \
   --observation_zmq tcp://127.0.0.1:5554 \
@@ -274,7 +456,7 @@ rejected=0
 
 这条链路已经正常。
 
-## 7. 正式实机执行
+## B.7 正式实机执行
 
 确认 dry-run 正常后，停止 dry-run 安全盒子，重新启动不带 `--dry-run` 的安全盒子：
 
@@ -301,6 +483,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
 cd /home/shugen/yanjie/act
 conda activate aloha
 
+# 默认加载 scripts/__pycache__/brush_policy_3cam（三目权重软链接）
 bash scripts/run_infer_brush_robot.sh \
   --io_backend zmq \
   --observation_zmq tcp://127.0.0.1:5554 \
@@ -317,7 +500,7 @@ bash scripts/run_infer_brush_robot.sh \
 
 确认机械臂运动安全、方向合理、位移可见后，再把 `--max_timesteps` 增加到 `100（一般五十步足够完成一次运行）` 或更多。
 
-## 8. 关于 target_delta_gain
+## B.8 关于 target_delta_gain
 
 当前模型原始 action chunk 很小，通常单步只有 `1 mm` 以内。为了确认完整链路和机械臂执行能力，短期调试使用：
 
@@ -349,7 +532,7 @@ DEBUG target_delta_gain: gain=10.00
 
 最终应尽量不用 debug 放大，而通过更合理的数据和模型训练得到可执行幅度。
 
-## 9. 运行顺序总表
+## B.9 运行顺序总表
 
 建议按以下终端顺序启动：
 
@@ -376,7 +559,7 @@ accepted > 0
 rejected = 0
 ```
 
-## 10. 常见问题
+## B.10 常见问题
 
 ### `ModuleNotFoundError: rclpy._rclpy_pybind11`
 
@@ -402,10 +585,26 @@ ros2 service list | grep mov_jog
 
 ### `MISSING_OBSERVATION: scan_2d`
 
-检查 3D 相机和 observation bridge：
+检查 3D 相机和 observation bridge。诊断前必须：
+
+```bash
+export ROS_DOMAIN_ID=9
+source /opt/ros/jazzy/setup.bash
+source /home/shugen/Documents/auto_welding/install/local_setup.bash
+source /home/shugen/yanjie/ros2_ws/install/local_setup.bash
+```
 
 ```bash
 ros2 service call /capture_2d std_srvs/srv/Trigger {}
+```
+
+若一直 `waiting for service to become available`，通常是 **ROS 域不一致**（采集节点在 `ROS_DOMAIN_ID=9`，诊断终端未设置）。
+
+若服务成功但采集时 `3d_2d=0`，与训练采集是同一类问题：重启相机栈后重试：
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh kill
+/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh
 ```
 
 `robot_observation_bridge.py` 必须使用：
@@ -452,7 +651,7 @@ ZMQ 端口被旧进程占用。停止旧的 `robot_observation_bridge.py` 或 `w
 已转发安全目标
 ```
 
-## 11. 后续训练建议
+## B.11 后续训练建议
 
 当前流程已经证明模型可以通过 ZMQ 和安全盒子驱动实机运动。下一步如果要提升模型本身效果，建议优先检查训练数据目标定义。
 

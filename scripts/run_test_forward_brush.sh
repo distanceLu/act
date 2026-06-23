@@ -2,8 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy}"
+# 权重软链接在 scripts/__pycache__/，真实 checkpoint 在外置硬盘
+CKPT_DIR="${BRUSH_CKPT_DIR:-${SCRIPT_DIR}/__pycache__/brush_policy_3cam}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
