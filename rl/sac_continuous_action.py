@@ -285,10 +285,10 @@ if "MUJOCO_GL" not in os.environ and not os.environ.get("DISPLAY"):
 from constants import START_ARM_POSE
 from sim_env import BOX_POSE, make_sim_env
 from utils import sample_box_pose, sample_insertion_pose
-from detr.models.detr_vae import DETRVAE, build_encoder
+from policy import ACTPolicy
 from detr.models.backbone import build_backbone
 from detr.models.transformer import (
-    TransformerEncoder, TransformerEncoderLayer, build_transformer,
+    TransformerEncoder, TransformerEncoderLayer,
 )
 
 # State feature dim: qpos(14) + qvel(14) + env_state(7) = 35
@@ -399,6 +399,7 @@ class SimEnvGymWrapper(gym.Env):
         self.rng = np.random.default_rng(seed)
         self.step_count = 0
         self.env = make_sim_env(task_name)
+        self.max_reward = self.env.task.max_reward
 
         self.action_space = self._build_action_space(action_joint_delta)
         self._set_object_pose()
@@ -437,6 +438,7 @@ class SimEnvGymWrapper(gym.Env):
             ]
         )
         image = np.asarray(observation["images"]["top"], dtype=np.float32) / 255.0
+        image = np.transpose(image, (2, 0, 1))  # HWC → CHW before flattening
         return np.concatenate([state, image.flatten()])
 
     def _set_object_pose(self) -> None:
@@ -502,32 +504,33 @@ def make_env(env_id, seed, idx, capture_video, run_name, episode_len, action_joi
 # ---------------------------------------------------------------------------
 
 
-def _build_act_model_args(args):
-    """Build argparse.Namespace for ACT model builder functions."""
-    return argparse.Namespace(
-        backbone=args.backbone,
-        dilation=False,
-        position_embedding="sine",
-        camera_names=["top"],
-        state_dim=14,
-        enc_layers=args.enc_layers,
-        dec_layers=args.dec_layers,
-        dim_feedforward=args.dim_feedforward,
-        hidden_dim=args.hidden_dim,
-        dropout=args.dropout,
-        nheads=args.nheads,
-        num_queries=args.chunk_size,
-        pre_norm=False,
-        masks=False,
-        lr_backbone=args.lr_backbone,
-    )
+def _build_policy_config(args):
+    """Build policy_config dict compatible with ACTPolicy."""
+    return {
+        'lr': args.lr_backbone,  # not used for inference, but required
+        'num_queries': args.chunk_size,
+        'kl_weight': 10,         # not used for inference
+        'hidden_dim': args.hidden_dim,
+        'dim_feedforward': args.dim_feedforward,
+        'lr_backbone': args.lr_backbone,
+        'backbone': args.backbone,
+        'enc_layers': args.enc_layers,
+        'dec_layers': args.dec_layers,
+        'nheads': args.nheads,
+        'camera_names': ['top'],
+        'state_dim': 14,
+    }
 
 
 def _split_obs(obs_tensor, image_height, image_width):
-    """Split flat observation tensor into state features and image."""
+    """Split flat observation tensor into state features and image.
+
+    Returns image as (batch, num_cameras=1, C, H, W) to match DETRVAE's
+    expected input format (camera dimension indexed by ``image[:, cam_id]``).
+    """
     state = obs_tensor[:, :STATE_DIM]
     image_flat = obs_tensor[:, STATE_DIM:]
-    image = image_flat.view(-1, 3, image_height, image_width)
+    image = image_flat.view(-1, 3, image_height, image_width).unsqueeze(1)
     return state, image
 
 
@@ -540,34 +543,32 @@ LOG_STD_MAX = 2
 LOG_STD_MIN = -5
 
 
-class ACTActorForSAC(DETRVAE):
-    """SAC Actor based on ACT (DETRVAE) CVAE architecture.
+class ACTActorForSAC(nn.Module):
+    """SAC Actor that wraps ACTPolicy.
 
-    Reuses the pretrained DETRVAE backbone, transformer decoder, and action_head
-    (as mean predictor).  Adds a separate log-std head for stochastic SAC policy.
+    Reuses the pretrained ACT model (backbone + transformer decoder + action_head)
+    as the mean predictor.  Adds a separate log-std head for stochastic SAC policy.
     Uses the first query output (chunk[0]) as the single-step action.
     """
 
-    def __init__(self, act_model_args):
-        backbones = [build_backbone(act_model_args)]
-        transformer = build_transformer(act_model_args)
-        encoder = build_encoder(act_model_args)
-        super().__init__(
-            backbones, transformer, encoder,
-            state_dim=act_model_args.state_dim,
-            num_queries=act_model_args.num_queries,
-            camera_names=act_model_args.camera_names,
-        )
-        # action_head (inherited, Linear(hidden_dim, state_dim)) serves as mean head
-        # Keep its name so ACT checkpoint keys match exactly.
-        hidden_dim = self.transformer.d_model
-        self.action_head_log_std = nn.Linear(hidden_dim, self.action_head.out_features)
-        self.normalize = transforms.Normalize(
+    def __init__(self, policy_config):
+        super().__init__()
+        self.policy = ACTPolicy(policy_config)
+        hidden_dim = policy_config['hidden_dim']
+        action_dim = policy_config['state_dim']  # 14
+        self.action_head_log_std = nn.Linear(hidden_dim, action_dim)
+        self._normalize = transforms.Normalize(
             mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225],
         )
         # action rescaling buffers (set by caller after env creation)
-        self.register_buffer("action_scale", torch.ones(14))
-        self.register_buffer("action_bias", torch.zeros(14))
+        self.register_buffer("action_scale", torch.ones(action_dim))
+        self.register_buffer("action_bias", torch.zeros(action_dim))
+        # dataset stats for matching ACT checkpoint preprocessing/postprocessing
+        self.register_buffer("qpos_stats_mean", torch.zeros(action_dim))
+        self.register_buffer("qpos_stats_std", torch.ones(action_dim))
+        self.register_buffer("action_stats_mean", torch.zeros(action_dim))
+        self.register_buffer("action_stats_std", torch.ones(action_dim))
+        self._has_action_stats = False
 
     def set_action_space(self, action_space):
         device = self.action_scale.device
@@ -578,59 +579,108 @@ class ACTActorForSAC(DETRVAE):
             torch.tensor((action_space.high + action_space.low) / 2.0,
                          dtype=torch.float32, device=device))
 
+    def load_dataset_stats(self, stats):
+        """Load stats used by ACT evaluation for qpos/action normalization."""
+        device = self.action_stats_mean.device
+        self.qpos_stats_mean.copy_(
+            torch.tensor(stats["qpos_mean"], dtype=torch.float32, device=device))
+        self.qpos_stats_std.copy_(
+            torch.tensor(stats["qpos_std"], dtype=torch.float32, device=device))
+        self.action_stats_mean.copy_(
+            torch.tensor(stats["action_mean"], dtype=torch.float32, device=device))
+        self.action_stats_std.copy_(
+            torch.tensor(stats["action_std"], dtype=torch.float32, device=device))
+        self._has_action_stats = True
+        print(f"Loaded dataset stats: qpos mean shape={self.qpos_stats_mean.shape}, "
+              f"action mean shape={self.action_stats_mean.shape}")
+
+    def preprocess_qpos(self, state):
+        qpos = state[:, :14]
+        if self._has_action_stats:
+            return (qpos - self.qpos_stats_mean) / self.qpos_stats_std
+        return qpos
+
+    def postprocess_action(self, raw_action):
+        if self._has_action_stats:
+            return raw_action * self.action_stats_std + self.action_stats_mean
+        return torch.tanh(raw_action) * self.action_scale + self.action_bias
+
+    def clip_action(self, action):
+        return torch.clamp(
+            action,
+            min=-self.action_scale + self.action_bias,
+            max=self.action_scale + self.action_bias,
+        )
+
     def forward(self, qpos, image):
-        """Return (mean, log_std) for the first action query.
-
-        *qpos* may be the full state vector (≥14 dims); only the first 14
-        (joint positions) are passed to ``input_proj_robot_state`` to stay
-        compatible with the original ACT checkpoint layout.
-        """
+        """Return (mean, log_std) for the first action query."""
+        model = self.policy.model
         bs = qpos.shape[0]
-        qpos_14 = qpos[:, :14]  # ACT only uses joint positions
-        image = self.normalize(image)
+        qpos_14 = self.preprocess_qpos(qpos)
 
-        # --- CVAE inference: latent = 0 (same as DETRVAE inference) ---
-        latent_sample = torch.zeros([bs, self.latent_dim],
+        # ImageNet normalisation (same as ACTPolicy.__call__)
+        image = self._normalize(image)
+
+        # CVAE inference: latent = 0
+        latent_sample = torch.zeros([bs, model.latent_dim],
                                     dtype=torch.float32, device=qpos.device)
-        latent_input = self.latent_out_proj(latent_sample)
+        latent_input = model.latent_out_proj(latent_sample)
 
-        # --- Image backbone ---
+        # Image backbone
         all_cam_features, all_cam_pos = [], []
-        features, pos = self.backbones[0](image)
-        features, pos = features[0], pos[0]
-        all_cam_features.append(self.input_proj(features))
-        all_cam_pos.append(pos)
+        for cam_id in range(len(model.camera_names)):
+            features, pos = model.backbones[0](image[:, cam_id])
+            features, pos = features[0], pos[0]
+            all_cam_features.append(model.input_proj(features))
+            all_cam_pos.append(pos)
 
-        # --- Proprio + transformer decoder ---
-        proprio_input = self.input_proj_robot_state(qpos_14)
+        # Proprio + transformer decoder
+        proprio_input = model.input_proj_robot_state(qpos_14)
         src = torch.cat(all_cam_features, axis=3)
         pos = torch.cat(all_cam_pos, axis=3)
-        hs = self.transformer(
-            src, None, self.query_embed.weight, pos,
-            latent_input, proprio_input, self.additional_pos_embed.weight,
-        )[0]  # (batch, num_queries, hidden_dim)
+        hs = model.transformer(
+            src, None, model.query_embed.weight, pos,
+            latent_input, proprio_input, model.additional_pos_embed.weight,
+        )[0]  # (bs, num_queries, hidden_dim)
 
-        # Take first query output
+        # First query output
         h0 = hs[:, 0]
-        mean = self.action_head(h0)
+        mean = model.action_head(h0)
         log_std = self.action_head_log_std(h0)
         log_std = torch.tanh(log_std)
         log_std = LOG_STD_MIN + 0.5 * (LOG_STD_MAX - LOG_STD_MIN) * (log_std + 1)
         return mean, log_std
 
+    def get_act_chunk(self, state, image):
+        """Return denormalized ACT action chunks, matching eval_act_policy.py."""
+        qpos = self.preprocess_qpos(state)
+        raw_actions = self.policy(qpos, image)
+        return self.postprocess_action(raw_actions)
+
     def get_action(self, state, image):
-        """Sample action via reparameterisation + tanh squashing."""
+        """Sample action.
+
+        With dataset stats loaded: denormalise to absolute joint positions, clip.
+        Without stats: standard tanh-squashed Gaussian (from-scratch SAC).
+        """
         mean, log_std = self(state, image)
         std = log_std.exp()
         normal = torch.distributions.Normal(mean, std)
         x_t = normal.rsample()
-        y_t = torch.tanh(x_t)
-        action = y_t * self.action_scale + self.action_bias
-        log_prob = normal.log_prob(x_t)
-        log_prob -= torch.log(self.action_scale * (1 - y_t.pow(2)) + 1e-6)
-        log_prob = log_prob.sum(1, keepdim=True)
-        mean = torch.tanh(mean) * self.action_scale + self.action_bias
-        return action, log_prob, mean
+
+        if self._has_action_stats:
+            action = self.clip_action(self.postprocess_action(x_t))
+            mean_action = self.clip_action(self.postprocess_action(mean))
+            log_prob = normal.log_prob(x_t).sum(1, keepdim=True)
+            return action, log_prob, mean_action
+        else:
+            y_t = torch.tanh(x_t)
+            action = y_t * self.action_scale + self.action_bias
+            log_prob = normal.log_prob(x_t)
+            log_prob -= torch.log(self.action_scale * (1 - y_t.pow(2)) + 1e-6)
+            log_prob = log_prob.sum(1, keepdim=True)
+            mean = torch.tanh(mean) * self.action_scale + self.action_bias
+            return action, log_prob, mean
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +729,7 @@ class ACTSoftQNetwork(nn.Module):
 
     def forward(self, state, image, action):
         bs = state.shape[0]
-        image = self.normalize(image)
+        image = self.normalize(image[:, 0])  # squeeze camera dim: (bs,3,H,W)
 
         # Image features
         img_features, _ = self.image_backbone(image)
@@ -746,25 +796,19 @@ def load_checkpoint(path, actor, qf1, qf2, qf1_target, qf2_target,
         print(f"Loaded SAC checkpoint: {path} (global_step={saved_step})")
         return saved_step
 
-    # ACT policy checkpoint – partial load
-    # ACTPolicy wraps DETRVAE as self.model, so keys have a "model." prefix.
-    has_prefix = any(k.startswith("model.") for k in checkpoint)
-    if has_prefix:
-        act_sd = {k[len("model."):]: v for k, v in checkpoint.items()
-                  if k.startswith("model.")}
-    else:
-        act_sd = checkpoint
-
+    # ACT policy checkpoint – partial load into actor.policy
+    # ACTPolicy state_dict keys match the checkpoint's "model.*" keys directly.
     print(f"Loading ACT policy checkpoint: {path}")
-    missing, unexpected = actor.load_state_dict(act_sd, strict=False)
-    n_loaded = len(act_sd) - len(unexpected)
-    print(f"  Loaded {n_loaded}/{len(act_sd)} params into actor"
-          f" ({len(missing)} missing, {len(unexpected)} unexpected)")
+    loading_status = actor.policy.load_state_dict(checkpoint, strict=False)
+    n_loaded = len(checkpoint) - len(loading_status.unexpected_keys)
+    print(f"  Loaded {n_loaded}/{len(checkpoint)} params into actor.policy"
+          f" ({len(loading_status.missing_keys)} missing,"
+          f" {len(loading_status.unexpected_keys)} unexpected)")
 
     # Copy backbone weights from actor to Q-networks
-    actor_bb = {k.replace("backbones.0.", ""): v
+    actor_bb = {k.replace("policy.model.backbones.0.", ""): v
                 for k, v in actor.state_dict().items()
-                if k.startswith("backbones.0.")}
+                if k.startswith("policy.model.backbones.0.")}
     for qf in [qf1, qf2, qf1_target, qf2_target]:
         qf_bb = {k.replace("image_backbone.", ""): v
                  for k, v in qf.state_dict().items()
@@ -784,35 +828,74 @@ def load_checkpoint(path, actor, qf1, qf2, qf1_target, qf2_target,
 # ---------------------------------------------------------------------------
 
 
+def _unwrap_vector_env(envs):
+    env = envs.envs[0]
+    while hasattr(env, "env") and not hasattr(env, "max_reward"):
+        env = env.env
+    return env
+
+
+def _select_act_chunk_actions(actor, obs, device, image_height, image_width,
+                              chunk_cache, chunk_offsets):
+    """Select deterministic ACT chunk actions like eval_act_policy.py."""
+    num_envs = obs.shape[0]
+    num_queries = actor.policy.model.num_queries
+    action_dim = actor.action_scale.numel()
+    if chunk_cache is None:
+        chunk_cache = torch.empty(
+            (num_envs, num_queries, action_dim), dtype=torch.float32, device=device)
+        chunk_offsets = np.zeros(num_envs, dtype=np.int64)
+
+    need_query = chunk_offsets == 0
+    if np.any(need_query):
+        obs_t = torch.as_tensor(obs[need_query], dtype=torch.float32, device=device)
+        state, image = _split_obs(obs_t, image_height, image_width)
+        query_indices = torch.as_tensor(np.flatnonzero(need_query), device=device)
+        with torch.no_grad():
+            chunk_cache[query_indices] = actor.get_act_chunk(state, image)
+
+    env_indices = torch.arange(num_envs, device=device)
+    offset_indices = torch.as_tensor(chunk_offsets, dtype=torch.long, device=device)
+    actions = chunk_cache[env_indices, offset_indices].detach().cpu().numpy()
+    chunk_offsets = (chunk_offsets + 1) % num_queries
+    return actions, chunk_cache, chunk_offsets
+
+
 def evaluate_policy(actor, envs, device, num_episodes, episode_len,
                     image_height, image_width):
     """Run evaluation rollouts and report success rate and average return."""
     actor.eval()
     successes, returns = [], []
+    env_max_reward = _unwrap_vector_env(envs).max_reward
 
     for ep in range(num_episodes):
         obs, _ = envs.reset()
+        chunk_cache, chunk_offsets = None, None
         ep_return = 0.0
-        ep_success = False
+        ep_highest_reward = 0.0
         for t in range(episode_len):
-            obs_t = torch.Tensor(obs).to(device)
-            state, image = _split_obs(obs_t, image_height, image_width)
-            with torch.no_grad():
-                actions, _, _ = actor.get_action(state, image)
-                actions = actions.cpu().numpy()
+            if actor._has_action_stats:
+                actions, chunk_cache, chunk_offsets = _select_act_chunk_actions(
+                    actor, obs, device, image_height, image_width,
+                    chunk_cache, chunk_offsets)
+            else:
+                obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
+                state, image = _split_obs(obs_t, image_height, image_width)
+                with torch.no_grad():
+                    _, _, mean_actions = actor.get_action(state, image)
+                    actions = mean_actions.cpu().numpy()
             next_obs, rewards, terminations, truncations, infos = envs.step(actions)
             ep_return += float(rewards[0])
-            if "final_info" in infos and infos["final_info"][0] is not None:
-                fi = infos["final_info"][0]
-                if "is_success" in fi:
-                    ep_success = ep_success or bool(fi["is_success"])
+            ep_highest_reward = max(ep_highest_reward, float(rewards[0]))
             obs = next_obs
             if terminations[0] or truncations[0]:
                 break
+        ep_success = ep_highest_reward >= env_max_reward
         successes.append(ep_success)
         returns.append(ep_return)
         print(f"Eval episode {ep+1}/{num_episodes}: "
-              f"return={ep_return:.2f}, success={ep_success}")
+              f"return={ep_return:.2f}, max_reward={ep_highest_reward:.0f}/{env_max_reward}, "
+              f"success={ep_success}")
 
     actor.train()
     success_rate = sum(successes) / len(successes)
@@ -874,13 +957,22 @@ if __name__ == "__main__":
     max_action = float(envs.single_action_space.high[0])
 
     # Build ACT-style models
-    act_args = _build_act_model_args(args)
-    actor = ACTActorForSAC(act_args).to(device)
+    policy_config = _build_policy_config(args)
+    actor = ACTActorForSAC(policy_config).to(device)
     actor.set_action_space(envs.single_action_space)
-    qf1 = ACTSoftQNetwork(act_args).to(device)
-    qf2 = ACTSoftQNetwork(act_args).to(device)
-    qf1_target = ACTSoftQNetwork(act_args).to(device)
-    qf2_target = ACTSoftQNetwork(act_args).to(device)
+    # Q-networks still use argparse.Namespace for their own architecture
+    qf_args = argparse.Namespace(
+        backbone=args.backbone, dilation=False, position_embedding="sine",
+        camera_names=['top'], state_dim=14,
+        enc_layers=args.enc_layers, dec_layers=args.dec_layers,
+        dim_feedforward=args.dim_feedforward, hidden_dim=args.hidden_dim,
+        dropout=args.dropout, nheads=args.nheads, num_queries=args.chunk_size,
+        pre_norm=False, masks=False, lr_backbone=args.lr_backbone,
+    )
+    qf1 = ACTSoftQNetwork(qf_args).to(device)
+    qf2 = ACTSoftQNetwork(qf_args).to(device)
+    qf1_target = ACTSoftQNetwork(qf_args).to(device)
+    qf2_target = ACTSoftQNetwork(qf_args).to(device)
     qf1_target.load_state_dict(qf1.state_dict())
     qf2_target.load_state_dict(qf2.state_dict())
 
@@ -939,6 +1031,18 @@ if __name__ == "__main__":
             args.load_checkpoint, actor, qf1, qf2, qf1_target, qf2_target,
             device, log_alpha=log_alpha,
         )
+        # Load dataset normalisation stats so the ACT checkpoint's normalised
+        # action outputs are properly converted to absolute joint positions.
+        _stats_dir = os.path.dirname(args.load_checkpoint)
+        _stats_path = os.path.join(_stats_dir, "dataset_stats.pkl")
+        if os.path.exists(_stats_path):
+            import pickle as _pkl
+            with open(_stats_path, "rb") as _f:
+                _stats = _pkl.load(_f)
+            actor.load_dataset_stats(_stats)
+        else:
+            print(f"Warning: dataset_stats.pkl not found at {_stats_path}. "
+                  "ACT checkpoint qpos/actions will NOT match eval preprocessing.")
 
     # Evaluation mode
     if args.eval:
@@ -952,26 +1056,47 @@ if __name__ == "__main__":
 
     # TRY NOT TO MODIFY: start the game
     obs, _ = envs.reset(seed=args.seed)
+    # When an ACT checkpoint and dataset_stats.pkl are loaded, collect warmup
+    # trajectories with the same deterministic chunk rollout as eval_act_policy.py.
+    use_act_checkpoint_policy = args.load_checkpoint is not None and actor._has_action_stats
+    act_chunk_cache, act_chunk_offsets = None, None
+    episode_highest_rewards = np.zeros(args.num_envs, dtype=np.float32)
+    env_max_reward = _unwrap_vector_env(envs).max_reward
     for global_step in range(args.total_timesteps):
         # ALGO LOGIC: put action logic here
-        if global_step < args.learning_starts:
+        if global_step < args.learning_starts and not use_act_checkpoint_policy:
             actions = np.array([envs.single_action_space.sample() for _ in range(envs.num_envs)])
+        elif use_act_checkpoint_policy and global_step < args.learning_starts:
+            actor.eval()
+            actions, act_chunk_cache, act_chunk_offsets = _select_act_chunk_actions(
+                actor, obs, device, args.image_height, args.image_width,
+                act_chunk_cache, act_chunk_offsets)
+            actor.train()
         else:
-            obs_t = torch.Tensor(obs).to(device)
+            obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
             state, image = _split_obs(obs_t, args.image_height, args.image_width)
             actions, _, _ = actor.get_action(state, image)
             actions = actions.detach().cpu().numpy()
 
         # TRY NOT TO MODIFY: execute the game and log data.
         next_obs, rewards, terminations, truncations, infos = envs.step(actions)
+        episode_highest_rewards = np.maximum(episode_highest_rewards, rewards)
 
         # TRY NOT TO MODIFY: record rewards for plotting purposes
         if "final_info" in infos:
-            for info in infos["final_info"]:
+            for idx, info in enumerate(infos["final_info"]):
                 if info is not None:
-                    print(f"global_step={global_step}, episodic_return={info['episode']['r']}")
+                    highest_reward = float(episode_highest_rewards[idx])
+                    is_success = highest_reward >= env_max_reward
+                    print(f"global_step={global_step}, episodic_return={info['episode']['r']}, "
+                          f"max_reward={highest_reward:.0f}/{env_max_reward}, success={is_success}")
                     writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
                     writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
+                    writer.add_scalar("charts/episode_success", float(is_success), global_step)
+                    writer.add_scalar("charts/episode_highest_reward", highest_reward, global_step)
+                    episode_highest_rewards[idx] = 0.0
+                    if act_chunk_offsets is not None:
+                        act_chunk_offsets[idx] = 0
                     break
 
         # TRY NOT TO MODIFY: save data to reply buffer; handle `final_observation`
