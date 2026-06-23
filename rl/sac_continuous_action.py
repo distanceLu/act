@@ -17,7 +17,10 @@ import torch.optim as optim
 import torchvision.transforms as transforms
 try:
     from torch.utils.tensorboard import SummaryWriter
+    _TENSORBOARD_AVAILABLE = True
 except ModuleNotFoundError:
+    _TENSORBOARD_AVAILABLE = False
+
     class SummaryWriter:
         def __init__(self, *args, **kwargs):
             pass
@@ -202,6 +205,68 @@ except ModuleNotFoundError:
         vector=SimpleNamespace(SyncVectorEnv=_SyncVectorEnv),
     )
 
+
+
+class SameStepSyncVectorEnv:
+    """Small vector env with explicit same-step autoreset semantics.
+
+    Gymnasium's default vector autoreset mode differs across versions.  This
+    class keeps rollout accounting stable by returning final_info and
+    final_observation on the done step, then immediately resetting that env.
+    """
+
+    def __init__(self, env_fns):
+        self.envs = [env_fn() for env_fn in env_fns]
+        self.num_envs = len(self.envs)
+        self.single_observation_space = self.envs[0].observation_space
+        self.single_action_space = self.envs[0].action_space
+
+    def reset(self, seed=None):
+        observations = []
+        for idx, env in enumerate(self.envs):
+            env_seed = None if seed is None else seed + idx
+            obs, _ = env.reset(seed=env_seed)
+            observations.append(obs)
+        return np.stack(observations), {}
+
+    def step(self, actions):
+        observations = []
+        rewards = []
+        terminations = []
+        truncations = []
+        final_infos = [None] * self.num_envs
+        final_observations = [None] * self.num_envs
+
+        for idx, (env, action) in enumerate(zip(self.envs, actions)):
+            obs, reward, terminated, truncated, info = env.step(action)
+            if terminated or truncated:
+                final_infos[idx] = info
+                final_observations[idx] = obs
+                obs, _ = env.reset()
+
+            observations.append(obs)
+            rewards.append(reward)
+            terminations.append(terminated)
+            truncations.append(truncated)
+
+        infos = {}
+        if any(info is not None for info in final_infos):
+            infos["final_info"] = final_infos
+            infos["final_observation"] = final_observations
+
+        return (
+            np.stack(observations),
+            np.asarray(rewards, dtype=np.float32),
+            np.asarray(terminations, dtype=bool),
+            np.asarray(truncations, dtype=bool),
+            infos,
+        )
+
+    def close(self):
+        for env in self.envs:
+            env.close()
+
+
 try:
     from cleanrl_utils.buffers import ReplayBuffer
 except ModuleNotFoundError:
@@ -314,6 +379,10 @@ class Args:
     """the entity (team) of wandb's project"""
     capture_video: bool = False
     """whether to capture videos of the agent performances (check out `videos` folder)"""
+    tensorboard: bool = True
+    """whether to record TensorBoard metrics"""
+    tensorboard_log_dir: str = "runs"
+    """directory for TensorBoard event files"""
 
     # Algorithm specific arguments
     env_id: str = "sim_transfer_cube"
@@ -331,9 +400,9 @@ class Args:
     batch_size: int = 32
     """the batch size of sample from the reply memory"""
     learning_starts: int = 1000
-    """timestep to start learning"""
+    """MDP steps to collect before learning starts"""
     train_period: int = 1
-    """train once every train_period * act_infer_interval environment steps after learning_starts"""
+    """train once every train_period MDP steps after learning_starts"""
     policy_lr: float = 3e-4
     """the learning rate of the policy network optimizer"""
     q_lr: float = 1e-3
@@ -352,9 +421,9 @@ class Args:
     """joint action range around START_ARM_POSE, in radians"""
 
     # Checkpoint arguments
-    ckpt_dir: str = "/media/shugen/LcxDisk/checkpoint"
+    ckpt_dir: str = "/media/shugen/LcxDisk/checkpoint/rl"
     """directory to save and load checkpoints"""
-    load_checkpoint: str = None
+    load_checkpoint: str = '/media/shugen/LcxDisk/checkpoint/policy_epoch_1000_seed_0.ckpt'
     """path to a checkpoint to load for evaluation or continued training"""
     eval: bool = False
     """evaluation mode: load checkpoint and run rollouts without training"""
@@ -474,9 +543,11 @@ class SimEnvGymWrapper(gym.Env):
 
         obs = self._flatten_observation(ts.observation)
         reward = float(ts.reward)
+        success = reward >= self.env.task.max_reward
+        # terminated = bool(ts.last()) or success
         terminated = bool(ts.last())
         truncated = self.step_count >= self.episode_len
-        info = {"is_success": reward >= self.env.task.max_reward}
+        info = {"is_success": success}
         return obs, reward, terminated, truncated, info
 
     def render(self):
@@ -932,7 +1003,15 @@ if __name__ == "__main__":
             monitor_gym=True,
             save_code=True,
         )
-    writer = SummaryWriter(f"runs/{run_name}")
+    if args.tensorboard and not _TENSORBOARD_AVAILABLE:
+        raise ModuleNotFoundError(
+            "TensorBoard logging is enabled by default, but torch.utils.tensorboard "
+            "could not be imported. Install tensorboard or run with --tensorboard false."
+        )
+    tb_log_path = os.path.join(args.tensorboard_log_dir, run_name)
+    writer = SummaryWriter(tb_log_path) if args.tensorboard else SummaryWriter()
+    if args.tensorboard:
+        print(f"TensorBoard logging to: {tb_log_path}")
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
@@ -947,7 +1026,7 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
 
     # env setup
-    envs = gym.vector.SyncVectorEnv(
+    envs = SameStepSyncVectorEnv(
         [
             make_env(
                 args.env_id,
@@ -1072,83 +1151,142 @@ if __name__ == "__main__":
     use_act_checkpoint_policy = args.load_checkpoint is not None and actor._has_action_stats
     act_chunk_cache, act_chunk_offsets = None, None
     episode_highest_rewards = np.zeros(args.num_envs, dtype=np.float32)
+    episode_successes = np.zeros(args.num_envs, dtype=bool)
+    episode_returns = np.zeros(args.num_envs, dtype=np.float32)
+    episode_lengths = np.zeros(args.num_envs, dtype=np.int32)
     env_max_reward = _unwrap_vector_env(envs).max_reward
     episode_stats_window = max(1, args.episode_stats_window)
     episode_return_window = deque(maxlen=episode_stats_window)
     episode_success_window = deque(maxlen=episode_stats_window)
     episode_length_window = deque(maxlen=episode_stats_window)
-    train_interval = max(1, args.train_period) * max(1, args.act_infer_interval)
-    for global_step in range(args.total_timesteps):
-        # ALGO LOGIC: put action logic here
-        if global_step < args.learning_starts and not use_act_checkpoint_policy:
-            actions = np.array([envs.single_action_space.sample() for _ in range(envs.num_envs)])
-        elif use_act_checkpoint_policy and global_step < args.learning_starts:
+    mdp_interval = min(max(1, args.act_infer_interval), actor.policy.model.num_queries)
+    train_period = max(1, args.train_period)
+    env_step = 0
+    mdp_step = 0
+    train_updates = 0
+    last_save_step = 0
+    while env_step < args.total_timesteps:
+        transition_obs = obs.copy()
+        mdp_rewards = np.zeros(args.num_envs, dtype=np.float32)
+        mdp_terminations = np.zeros(args.num_envs, dtype=bool)
+        mdp_truncations = np.zeros(args.num_envs, dtype=bool)
+        mdp_infos = {}
+        transition_action = None
+
+        # ALGO LOGIC: choose one high-level action per MDP step.
+        # One MDP step spans mdp_interval low-level env steps.
+        if mdp_step < args.learning_starts and not use_act_checkpoint_policy:
+            transition_action = np.array(
+                [envs.single_action_space.sample() for _ in range(envs.num_envs)]
+            )
+            action_mode = "repeat"
+        elif use_act_checkpoint_policy and mdp_step < args.learning_starts:
             actor.eval()
-            actions, act_chunk_cache, act_chunk_offsets = _select_act_chunk_actions(
-                actor, obs, device, args.image_height, args.image_width,
-                act_chunk_cache, act_chunk_offsets, args.act_infer_interval)
-            actor.train()
+            action_mode = "act_chunk"
         else:
             obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
             state, image = _split_obs(obs_t, args.image_height, args.image_width)
             actions, _, _ = actor.get_action(state, image)
-            actions = actions.detach().cpu().numpy()
+            transition_action = actions.detach().cpu().numpy()
+            action_mode = "repeat"
 
-        # TRY NOT TO MODIFY: execute the game and log data.
-        next_obs, rewards, terminations, truncations, infos = envs.step(actions)
-        env_step = global_step + 1
-        episode_highest_rewards = np.maximum(episode_highest_rewards, rewards)
+        low_level_steps = min(mdp_interval, args.total_timesteps - env_step)
+        next_obs = obs
+        for _ in range(low_level_steps):
+            if action_mode == "act_chunk":
+                actions, act_chunk_cache, act_chunk_offsets = _select_act_chunk_actions(
+                    actor, obs, device, args.image_height, args.image_width,
+                    act_chunk_cache, act_chunk_offsets, mdp_interval)
+                if transition_action is None:
+                    transition_action = actions.copy()
+            else:
+                actions = transition_action
 
-        # TRY NOT TO MODIFY: record rewards for plotting purposes
-        if "final_info" in infos:
-            for idx, info in enumerate(infos["final_info"]):
-                if info is not None:
-                    highest_reward = float(episode_highest_rewards[idx])
-                    episodic_return = float(info["episode"]["r"])
-                    episodic_length = int(info["episode"]["l"])
-                    is_success = highest_reward >= env_max_reward
-                    episode_return_window.append(episodic_return)
-                    episode_success_window.append(float(is_success))
-                    episode_length_window.append(episodic_length)
-                    window_count = len(episode_return_window)
-                    window_success_count = int(sum(episode_success_window))
-                    window_success_rate = window_success_count / window_count
-                    window_avg_return = sum(episode_return_window) / window_count
-                    window_avg_length = sum(episode_length_window) / window_count
-                    print(f"global_step={global_step}, episodic_return={episodic_return:.1f}, "
-                          f"max_reward={highest_reward:.0f}/{env_max_reward}, success={is_success}, "
-                          f"window={window_count}, win_success={window_success_rate:.1%} "
-                          f"({window_success_count}/{window_count}), "
-                          f"win_return={window_avg_return:.1f}, win_len={window_avg_length:.1f}")
-                    writer.add_scalar("charts/episodic_return", episodic_return, global_step)
-                    writer.add_scalar("charts/episodic_length", episodic_length, global_step)
-                    writer.add_scalar("charts/window_success_rate", window_success_rate, global_step)
-                    writer.add_scalar("charts/window_avg_return", window_avg_return, global_step)
-                    writer.add_scalar("charts/window_avg_length", window_avg_length, global_step)
-                    writer.add_scalar("charts/episode_success", float(is_success), global_step)
-                    writer.add_scalar("charts/episode_highest_reward", highest_reward, global_step)
-                    episode_highest_rewards[idx] = 0.0
-                    if act_chunk_offsets is not None:
-                        act_chunk_offsets[idx] = 0
-                    break
+            next_obs, rewards, terminations, truncations, infos = envs.step(actions)
+            env_step += 1
+            mdp_rewards += rewards
+            mdp_terminations = np.logical_or(mdp_terminations, terminations)
+            mdp_truncations = np.logical_or(mdp_truncations, truncations)
+            episode_returns += rewards
+            episode_lengths += 1
+            episode_highest_rewards = np.maximum(episode_highest_rewards, rewards)
+            episode_successes = np.logical_or(episode_successes, rewards >= env_max_reward)
+            if "is_success" in infos:
+                episode_successes = np.logical_or(episode_successes, np.asarray(infos["is_success"], dtype=bool))
 
-        # TRY NOT TO MODIFY: save data to reply buffer; handle `final_observation`
+            if "final_info" in infos:
+                mdp_infos = infos
+
+            # Record completed episodes. Some Gymnasium versions expose final_info,
+            # others only expose vector termination masks here, so keep local stats.
+            for idx, done in enumerate(np.logical_or(terminations, truncations)):
+                if not done:
+                    continue
+
+                highest_reward = float(episode_highest_rewards[idx])
+                episodic_return = float(episode_returns[idx])
+                episodic_length = int(episode_lengths[idx])
+                info = None
+                if "final_info" in infos and infos["final_info"][idx] is not None:
+                    info = infos["final_info"][idx]
+                    if "episode" in info:
+                        episodic_return = float(info["episode"]["r"])
+                        episodic_length = int(info["episode"]["l"])
+                is_success = bool(episode_successes[idx] or highest_reward >= env_max_reward)
+                episode_return_window.append(episodic_return)
+                episode_success_window.append(float(is_success))
+                episode_length_window.append(episodic_length)
+                window_count = len(episode_return_window)
+                window_success_count = int(sum(episode_success_window))
+                window_success_rate = window_success_count / window_count
+                window_avg_return = sum(episode_return_window) / window_count
+                window_avg_length = sum(episode_length_window) / window_count
+                print(f"env_step={env_step}, mdp_step={mdp_step}, "
+                      f"episodic_return={episodic_return:.1f}, "
+                      f"max_reward={highest_reward:.0f}/{env_max_reward}, success={is_success}, "
+                      f"window={window_count}, window_success={window_success_rate:.1%} "
+                      f"({window_success_count}/{window_count}), "
+                      f"window_return={window_avg_return:.1f}, "
+                      f"window_len={window_avg_length:.1f}")
+                writer.add_scalar("charts/episodic_return", episodic_return, env_step)
+                writer.add_scalar("charts/episodic_length", episodic_length, env_step)
+                writer.add_scalar("charts/window_success_rate", window_success_rate, env_step)
+                writer.add_scalar("charts/window_avg_return", window_avg_return, env_step)
+                writer.add_scalar("charts/window_avg_length", window_avg_length, env_step)
+                writer.add_scalar("charts/episode_success", float(is_success), env_step)
+                writer.add_scalar("charts/episode_highest_reward", highest_reward, env_step)
+                episode_highest_rewards[idx] = 0.0
+                episode_successes[idx] = False
+                episode_returns[idx] = 0.0
+                episode_lengths[idx] = 0
+                if act_chunk_offsets is not None:
+                    act_chunk_offsets[idx] = mdp_interval
+
+            obs = next_obs
+            if np.any(terminations) or np.any(truncations):
+                break
+
+        if action_mode == "act_chunk":
+            actor.train()
+
+        # Save one replay transition per high-level MDP step.
         real_next_obs = next_obs.copy()
-        for idx, trunc in enumerate(truncations):
-            if trunc:
-                real_next_obs[idx] = infos["final_observation"][idx]
-        rb.add(obs, real_next_obs, actions, rewards, terminations, infos)
+        if "final_observation" in mdp_infos:
+            for idx, done in enumerate(np.logical_or(mdp_terminations, mdp_truncations)):
+                if done and mdp_infos["final_observation"][idx] is not None:
+                    real_next_obs[idx] = mdp_infos["final_observation"][idx]
+        rb.add(transition_obs, real_next_obs, transition_action, mdp_rewards, mdp_terminations, mdp_infos)
+        mdp_step += 1
 
-        # TRY NOT TO MODIFY: CRUCIAL step easy to overlook
-        obs = next_obs
-
-        # Save checkpoint periodically
-        if args.save_frequency > 0 and global_step > args.learning_starts and global_step % args.save_frequency == 0:
-            ckpt_path = os.path.join(args.ckpt_dir, f"sac_step_{global_step}_seed_{args.seed}.ckpt")
-            save_checkpoint(ckpt_path, actor, qf1, qf2, qf1_target, qf2_target, global_step, log_alpha=log_alpha)
+        # Save checkpoint periodically by low-level environment steps.
+        if (args.save_frequency > 0 and mdp_step > args.learning_starts
+                and env_step - last_save_step >= args.save_frequency):
+            ckpt_path = os.path.join(args.ckpt_dir, f"sac_step_{env_step}_seed_{args.seed}.ckpt")
+            save_checkpoint(ckpt_path, actor, qf1, qf2, qf1_target, qf2_target, env_step, log_alpha=log_alpha)
+            last_save_step = env_step
 
         # ALGO LOGIC: training.
-        should_train = env_step > args.learning_starts and env_step % train_interval == 0
+        should_train = mdp_step > args.learning_starts and mdp_step % train_period == 0
         if should_train:
             data = rb.sample(args.batch_size)
             # Split observations into state + image
@@ -1173,7 +1311,10 @@ if __name__ == "__main__":
             qf_loss.backward()
             q_optimizer.step()
 
-            if global_step % args.policy_frequency == 0:  # TD 3 Delayed update support
+            train_updates += 1
+            actor_loss = None
+            alpha_loss = None
+            if train_updates % args.policy_frequency == 0:  # TD 3 Delayed update support
                 for _ in range(
                     args.policy_frequency
                 ):  # compensate for the delay by doing 'actor_update_interval' instead of 1
@@ -1198,28 +1339,29 @@ if __name__ == "__main__":
                         alpha = log_alpha.exp().item()
 
             # update the target networks
-            if global_step % args.target_network_frequency == 0:
+            if train_updates % args.target_network_frequency == 0:
                 for param, target_param in zip(qf1.parameters(), qf1_target.parameters()):
                     target_param.data.copy_(args.tau * param.data + (1 - args.tau) * target_param.data)
                 for param, target_param in zip(qf2.parameters(), qf2_target.parameters()):
                     target_param.data.copy_(args.tau * param.data + (1 - args.tau) * target_param.data)
 
-            if global_step % 100 == 0:
-                writer.add_scalar("losses/qf1_values", qf1_a_values.mean().item(), global_step)
-                writer.add_scalar("losses/qf2_values", qf2_a_values.mean().item(), global_step)
-                writer.add_scalar("losses/qf1_loss", qf1_loss.item(), global_step)
-                writer.add_scalar("losses/qf2_loss", qf2_loss.item(), global_step)
-                writer.add_scalar("losses/qf_loss", qf_loss.item() / 2.0, global_step)
-                writer.add_scalar("losses/actor_loss", actor_loss.item(), global_step)
-                writer.add_scalar("losses/alpha", alpha, global_step)
-                print("SPS:", int(global_step / (time.time() - start_time)))
+            if train_updates % 100 == 0:
+                writer.add_scalar("losses/qf1_values", qf1_a_values.mean().item(), env_step)
+                writer.add_scalar("losses/qf2_values", qf2_a_values.mean().item(), env_step)
+                writer.add_scalar("losses/qf1_loss", qf1_loss.item(), env_step)
+                writer.add_scalar("losses/qf2_loss", qf2_loss.item(), env_step)
+                writer.add_scalar("losses/qf_loss", qf_loss.item() / 2.0, env_step)
+                if actor_loss is not None:
+                    writer.add_scalar("losses/actor_loss", actor_loss.item(), env_step)
+                writer.add_scalar("losses/alpha", alpha, env_step)
+                print("SPS:", int(env_step / (time.time() - start_time)))
                 writer.add_scalar(
                     "charts/SPS",
-                    int(global_step / (time.time() - start_time)),
-                    global_step,
+                    int(env_step / (time.time() - start_time)),
+                    env_step,
                 )
-                if args.autotune:
-                    writer.add_scalar("losses/alpha_loss", alpha_loss.item(), global_step)
+                if args.autotune and alpha_loss is not None:
+                    writer.add_scalar("losses/alpha_loss", alpha_loss.item(), env_step)
 
     # Save final checkpoint
     final_ckpt_path = os.path.join(args.ckpt_dir, f"sac_final_seed_{args.seed}.ckpt")

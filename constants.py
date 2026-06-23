@@ -2,17 +2,17 @@ import pathlib
 
 ### Task parameters
 DATA_DIR = '<put your data dir here>'
-BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
-BRUSH_HDF5_DATA_DIR = '/home/shugen/yanjie/act/data/brush_hdf5/2026-06-15'
+BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-23'
+BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23'
 
 TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {
         'dataset_dir': BRUSH_HDF5_DATA_DIR,
         'raw_dataset_dir': BRUSH_RAW_DATA_DIR,
-        'num_episodes': 24,
+        'num_episodes': 2,
         'episode_len': None,
         'state_dim': 6,
-        'camera_names': ['pool', 'scan_2d'],
+        'camera_names': ['pool', 'scan_2d', 'paper_aruco'],
         'action_offset': 0,
         'real_robot_eval': False,
     },
