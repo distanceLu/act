@@ -33,6 +33,10 @@ CAMERA_CONFIGS = {
         "raw_dir": "camera_3d_2d",
         "size": (320, 256),  # width, height; must match pool for the current ACT image tensor
     },
+    "paper_aruco": {
+        "raw_dir": "camera_paper_aruco",
+        "size": (320, 256),
+    },
 }
 
 
@@ -125,9 +129,17 @@ def max_or_zero(values):
 
 
 def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_timestamps, scan_paths,
-                       pose_timestamps, poses, timestamp_scale, compression):
+                       pose_timestamps, poses, timestamp_scale, compression,
+                       paper_timestamps=None, paper_paths=None):
     pose_indices = nearest_indices(pose_timestamps, pool_timestamps)
     scan_indices = nearest_indices(scan_timestamps, pool_timestamps)
+    paper_indices = None
+    paper_dt = np.asarray([], dtype=np.float64)
+    paper_repeats = 0
+    if paper_timestamps is not None and paper_paths is not None and len(paper_paths) > 0:
+        paper_indices = nearest_indices(paper_timestamps, pool_timestamps)
+        paper_dt = np.abs(paper_timestamps[paper_indices] - pool_timestamps) * timestamp_scale
+        paper_repeats = len(paper_indices) - len(np.unique(paper_indices))
 
     qpos = poses[pose_indices].astype(np.float32)
     qvel = compute_qvel(pool_timestamps, qpos, timestamp_scale)
@@ -149,6 +161,9 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         root.attrs["pool_to_tool_pose_max_dt_sec"] = max_or_zero(pose_dt)
         root.attrs["pool_to_scan_2d_max_dt_sec"] = max_or_zero(scan_dt)
         root.attrs["scan_2d_repeat_count"] = int(scan_repeats)
+        if paper_indices is not None:
+            root.attrs["pool_to_paper_aruco_max_dt_sec"] = max_or_zero(paper_dt)
+            root.attrs["paper_aruco_repeat_count"] = int(paper_repeats)
 
         obs = root.create_group("observations")
         images = obs.create_group("images")
@@ -172,12 +187,27 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
             chunks=(1, scan_h, scan_w, 3),
             compression=image_compression,
         )
+        paper_ds = None
+        if paper_indices is not None:
+            paper_h, paper_w = CAMERA_CONFIGS["paper_aruco"]["size"][1], CAMERA_CONFIGS["paper_aruco"]["size"][0]
+            paper_ds = images.create_dataset(
+                "paper_aruco",
+                (len(pool_paths), paper_h, paper_w, 3),
+                dtype="uint8",
+                chunks=(1, paper_h, paper_w, 3),
+                compression=image_compression,
+            )
 
         for idx, pool_path in enumerate(pool_paths):
             pool_ds[idx] = read_resize_rgb(pool_path, CAMERA_CONFIGS["pool"]["size"])
             scan_ds[idx] = read_resize_rgb(scan_paths[scan_indices[idx]], CAMERA_CONFIGS["scan_2d"]["size"])
+            if paper_indices is not None and paper_ds is not None:
+                paper_ds[idx] = read_resize_rgb(
+                    paper_paths[paper_indices[idx]],
+                    CAMERA_CONFIGS["paper_aruco"]["size"],
+                )
 
-    return {
+    result = {
         "T": len(pool_paths),
         "pool_to_tool_pose_max_dt_sec": max_or_zero(pose_dt),
         "pool_to_tool_pose_mean_dt_sec": float(pose_dt.mean()) if len(pose_dt) else 0.0,
@@ -186,6 +216,15 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         "scan_2d_repeat_count": int(scan_repeats),
         "unique_scan_2d_frames": int(len(np.unique(scan_indices))),
     }
+    if paper_indices is not None:
+        result.update({
+            "paper_aruco_jpg": len(paper_paths),
+            "pool_to_paper_aruco_max_dt_sec": max_or_zero(paper_dt),
+            "pool_to_paper_aruco_mean_dt_sec": float(paper_dt.mean()) if len(paper_dt) else 0.0,
+            "paper_aruco_repeat_count": int(paper_repeats),
+            "unique_paper_aruco_frames": int(len(np.unique(paper_indices))),
+        })
+    return result
 
 
 def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compression, overwrite):
@@ -198,6 +237,16 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
     scan_timestamps, scan_paths = list_timestamped_images(session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"])
     pose_timestamps, poses, header_count, bad_rows = read_tool_pose_csv(session_dir / "robot_state" / "tool_pose.csv")
 
+    paper_dir = session_dir / CAMERA_CONFIGS["paper_aruco"]["raw_dir"]
+    paper_timestamps = None
+    paper_paths = None
+    if paper_dir.is_dir():
+        try:
+            paper_timestamps, paper_paths = list_timestamped_images(paper_dir)
+        except FileNotFoundError:
+            paper_timestamps = None
+            paper_paths = None
+
     quality = write_episode_hdf5(
         out_path,
         session,
@@ -209,6 +258,8 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         poses,
         timestamp_scale,
         compression,
+        paper_timestamps=paper_timestamps,
+        paper_paths=paper_paths,
     )
     quality.update({
         "episode_id": episode_idx,
@@ -216,6 +267,7 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         "status": "success",
         "pool_jpg": len(pool_paths),
         "scan_2d_jpg": len(scan_paths),
+        "paper_aruco_jpg": len(paper_paths) if paper_paths is not None else 0,
         "tool_pose_rows": len(poses),
         "csv_header_rows": header_count,
         "csv_bad_rows": len(bad_rows),
@@ -264,6 +316,7 @@ def main():
         "T",
         "pool_jpg",
         "scan_2d_jpg",
+        "paper_aruco_jpg",
         "tool_pose_rows",
         "csv_header_rows",
         "csv_bad_rows",
@@ -273,21 +326,31 @@ def main():
         "pool_to_scan_2d_mean_dt_sec",
         "scan_2d_repeat_count",
         "unique_scan_2d_frames",
+        "pool_to_paper_aruco_max_dt_sec",
+        "pool_to_paper_aruco_mean_dt_sec",
+        "paper_aruco_repeat_count",
+        "unique_paper_aruco_frames",
         "hdf5_path",
     ]
     write_csv(out_dir / "manifest.csv", quality_rows, manifest_fields)
     write_csv(out_dir / "quality_report.csv", quality_rows, quality_fields)
 
+    camera_names = ["pool", "scan_2d"]
+    image_shapes = {
+        "pool": [256, 320, 3],
+        "scan_2d": [256, 320, 3],
+    }
+    if any(row.get("paper_aruco_jpg", 0) for row in quality_rows):
+        camera_names.append("paper_aruco")
+        image_shapes["paper_aruco"] = [256, 320, 3]
+
     metadata = {
         "raw_dir": str(raw_dir),
         "out_dir": str(out_dir),
         "num_episodes": len(quality_rows),
-        "camera_names": ["pool", "scan_2d"],
+        "camera_names": camera_names,
         "state_dim": 6,
-        "image_shapes": {
-            "pool": [256, 320, 3],
-            "scan_2d": [256, 320, 3],
-        },
+        "image_shapes": image_shapes,
         "action_alignment": "action[t] = qpos[min(t + 1, T - 1)]",
         "timestamp_scale": args.timestamp_scale,
         "sessions": quality_rows,

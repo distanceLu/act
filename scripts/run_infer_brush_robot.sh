@@ -3,8 +3,22 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy}"
+
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
+
+PAPER_ARUCO_COLLECT="${PAPER_ARUCO_COLLECT:-1}"
+PAPER_ARUCO_PID=""
+PAPER_ARUCO_SESSION_DIR=""
+
+cleanup() {
+  if [ -n "${PAPER_ARUCO_PID}" ] && kill -0 "${PAPER_ARUCO_PID}" 2>/dev/null; then
+    kill "${PAPER_ARUCO_PID}" 2>/dev/null || true
+    wait "${PAPER_ARUCO_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
 
 if [ -f "/home/shugen/yanjie/ros2_ws/install/setup.bash" ]; then
   set +u
@@ -12,9 +26,38 @@ if [ -f "/home/shugen/yanjie/ros2_ws/install/setup.bash" ]; then
   set -u
 fi
 
+if [ "${PAPER_ARUCO_COLLECT}" != "0" ]; then
+  PAPER_ARUCO_DATE="${PAPER_ARUCO_DATE:-$(date +%F)}"
+  PAPER_ARUCO_TIME="${PAPER_ARUCO_TIME:-$(date +%H-%M-%S)}"
+  PAPER_ARUCO_SESSION_DIR="${PAPER_ARUCO_SESSION_DIR:-/home/shugen/yanjie/ros2_ws/data_collect/${PAPER_ARUCO_DATE}/${PAPER_ARUCO_TIME}}"
+  PAPER_ARUCO_DEVICE="${PAPER_ARUCO_DEVICE:-/dev/video0}"
+  PAPER_ARUCO_HZ="${PAPER_ARUCO_HZ:-2.0}"
+  PAPER_ARUCO_WIDTH="${PAPER_ARUCO_WIDTH:-3840}"
+  PAPER_ARUCO_HEIGHT="${PAPER_ARUCO_HEIGHT:-2160}"
+  PAPER_ARUCO_WARMUP_FRAMES="${PAPER_ARUCO_WARMUP_FRAMES:-30}"
+
+  mkdir -p "${PAPER_ARUCO_SESSION_DIR}"
+  echo "启动纸张 ArUco 相机采集: ${PAPER_ARUCO_SESSION_DIR}"
+  python3 /home/shugen/yanjie/ros2_ws/scripts/paper_aruco_localize.py \
+    --collect \
+    --session-dir "${PAPER_ARUCO_SESSION_DIR}" \
+    --save-date "${PAPER_ARUCO_DATE}" \
+    --device "${PAPER_ARUCO_DEVICE}" \
+    --width "${PAPER_ARUCO_WIDTH}" \
+    --height "${PAPER_ARUCO_HEIGHT}" \
+    --warmup-frames "${PAPER_ARUCO_WARMUP_FRAMES}" \
+    --collect-hz "${PAPER_ARUCO_HZ}" &
+  PAPER_ARUCO_PID="$!"
+  sleep 1
+  if ! kill -0 "${PAPER_ARUCO_PID}" 2>/dev/null; then
+    echo "纸张 ArUco 相机采集启动失败，请检查 ${PAPER_ARUCO_DEVICE}" >&2
+    exit 1
+  fi
+fi
+
 python3 scripts/infer_brush_robot.py \
   --task_name brush_tool_pose_2026_06_15 \
-  --ckpt_dir scripts/models/brush_policy \
+  --ckpt_dir "${CKPT_DIR}" \
   --policy_class ACT \
   --kl_weight 10 \
   --chunk_size 30 \

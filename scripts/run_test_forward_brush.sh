@@ -3,6 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy}"
+
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
 
@@ -13,5 +15,5 @@ python3 scripts/test_forward_brush.py \
   --chunk_size 30 \
   --hidden_dim 512 \
   --dim_feedforward 3200 \
-  --ckpt scripts/models/brush_policy/policy_best.ckpt \
+  --ckpt "${CKPT_DIR}/policy_best.ckpt" \
   "$@"
