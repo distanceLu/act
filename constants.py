@@ -4,6 +4,15 @@ import pathlib
 DATA_DIR = '<put your data dir here>'
 BRUSH_RAW_DATA_DIR = '/mnt/data/lcx/data/brush/data_collect/2026-06-15'
 BRUSH_HDF5_DATA_DIR = '/mnt/data/lcx/data/brush/hdf5/2026-06-15'
+DRAW_TRIANGLE_RAW_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning'
+DRAW_TRIANGLE_HDF5_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5'
+
+def count_contiguous_episodes(dataset_dir, default):
+    dataset_dir = pathlib.Path(dataset_dir)
+    count = 0
+    while (dataset_dir / f'episode_{count}.hdf5').exists():
+        count += 1
+    return count or default
 
 TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {
@@ -13,6 +22,16 @@ TASK_CONFIGS = {
         'episode_len': None,
         'state_dim': 6,
         'camera_names': ['pool', 'scan_2d'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+    },
+    'draw_triangle_motionplanning': {
+        'dataset_dir': DRAW_TRIANGLE_HDF5_DATA_DIR,
+        'raw_dataset_dir': DRAW_TRIANGLE_RAW_DATA_DIR,
+        'num_episodes': count_contiguous_episodes(DRAW_TRIANGLE_HDF5_DATA_DIR, 1000),
+        'episode_len': None,
+        'state_dim': 7,
+        'camera_names': ['base_camera'],
         'action_offset': 0,
         'real_robot_eval': False,
     },

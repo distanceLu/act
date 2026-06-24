@@ -2,9 +2,11 @@
 Minimal ACT rollout on ManiSkill DrawTriangle-v1.
 
 Example:
-    python rl/act_draw_triangle.py \
-      --ckpt-dir /mnt/data/lcx/act/ckpt/brush \
-      --replan-interval 30
+    CUDA_VISIBLE_DEVICES=7 python rl/act_draw_triangle.py \
+        --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle \
+        --ckpt-name policy_epoch_1500_seed_0.ckpt \
+        --save-video \
+        --num-episodes 1
 """
 
 import argparse
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
+import imageio
 import numpy as np
 import torch
 import torch.nn as nn
@@ -101,8 +104,8 @@ def get_image_tensor(obs: dict[str, Any], camera_names: list[str]) -> torch.Tens
     return torch.from_numpy(np.stack(images, axis=0)).float().unsqueeze(0)
 
 
-def load_act(ckpt_dir: str, camera_names: list[str], device: torch.device):
-    ckpt_path = os.path.join(ckpt_dir, "policy_best.ckpt")
+def load_act(ckpt_dir: str, ckpt_name: str, camera_names: list[str], device: torch.device):
+    ckpt_path = os.path.join(ckpt_dir, ckpt_name)
     stats_path = os.path.join(ckpt_dir, "dataset_stats.pkl")
 
     state_dict = torch.load(ckpt_path, map_location=device)
@@ -151,6 +154,8 @@ def make_env(args: argparse.Namespace):
     import mani_skill.envs  # noqa: F401
 
     render_mode = None if args.render_mode == "none" else args.render_mode
+    if args.save_video and render_mode is None:
+        render_mode = "rgb_array"
     return gym.make(
         "DrawTriangle-v1",
         obs_mode="rgb",
@@ -163,24 +168,53 @@ def make_env(args: argparse.Namespace):
     )
 
 
-def main(args: argparse.Namespace):
-    device = torch.device(args.device)
-    camera_names = parse_camera_names(args.camera_names)
-    policy, stats, chunk_size = load_act(args.ckpt_dir, camera_names, device)
+def get_render_frame(env: gym.Env) -> np.ndarray:
+    frame = env.render()
+    frame = first_env(to_numpy(frame))
+    if frame.ndim != 3 or frame.shape[-1] < 3:
+        raise ValueError(f"Expected RGB render frame, got shape {frame.shape}")
+    return frame[..., :3].astype(np.uint8)
 
-    if args.replan_interval > chunk_size:
-        raise ValueError(f"--replan-interval ({args.replan_interval}) must be <= checkpoint chunk_size ({chunk_size})")
 
-    env = make_env(args)
-    print("Action space:", env.action_space)
-    print("Control mode:", env.unwrapped.control_mode)
+def save_mp4(frames: list[np.ndarray], video_path: Path, fps: int) -> None:
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    with imageio.get_writer(
+        video_path,
+        fps=fps,
+        codec="libx264",
+        pixelformat="yuv420p",
+        macro_block_size=16,
+    ) as writer:
+        for frame in frames:
+            writer.append_data(frame)
+    print(f"Saved video to: {video_path}")
 
-    obs, _ = env.reset(seed=args.seed, options=dict(reconfigure=True))
-    if args.seed is not None:
-        env.action_space.seed(args.seed)
+
+def info_success(info: dict[str, Any]) -> bool:
+    if "success" not in info:
+        return False
+    success = np.asarray(to_numpy(info["success"])).reshape(-1)
+    return bool(success[0])
+
+
+def run_episode(
+    env: gym.Env,
+    policy: ACTInferencePolicy,
+    stats: dict[str, Any],
+    camera_names: list[str],
+    args: argparse.Namespace,
+    device: torch.device,
+    episode_id: int,
+) -> bool:
+    seed = None if args.seed is None else args.seed + episode_id
+    obs, _ = env.reset(seed=seed, options=dict(reconfigure=True))
+    if seed is not None:
+        env.action_space.seed(seed)
 
     chunk_actions = None
     chunk_index = 0
+    success = False
+    video_frames = []
 
     with torch.inference_mode():
         for t in range(args.max_steps):
@@ -191,7 +225,7 @@ def main(args: argparse.Namespace):
                 image_tensor = get_image_tensor(obs, camera_names).to(device)
                 chunk_actions = policy(qpos_tensor, image_tensor).squeeze(0).cpu().numpy()
                 chunk_index = 0
-                print(f"[step {t}] infer chunk {chunk_actions.shape}")
+                print(f"[episode {episode_id} step {t}] infer chunk {chunk_actions.shape}")
 
             raw_action = chunk_actions[chunk_index]
             act_action = postprocess_action(raw_action, stats)
@@ -199,14 +233,48 @@ def main(args: argparse.Namespace):
 
             obs, reward, terminated, truncated, info = env.step(env_action)
             chunk_index += 1
+            success = success or info_success(info)
 
             if args.render_mode == "human":
                 env.render()
+            if args.save_video:
+                video_frames.append(get_render_frame(env))
 
             done = bool(np.asarray(terminated | truncated).reshape(-1)[0])
             if done:
-                print(f"Episode ended at step {t}, reward={reward}, info={info}")
+                print(f"Episode {episode_id} ended at step {t}, reward={reward}, info={info}")
                 break
+
+    if args.save_video:
+        video_dir = Path(args.video_dir or Path(args.ckpt_dir) / "rollout_videos")
+        video_path = video_dir / f"episode_{episode_id:03d}.mp4"
+        save_mp4(video_frames, video_path, args.video_fps)
+
+    return success
+
+
+def main(args: argparse.Namespace):
+    device = torch.device(args.device)
+    camera_names = parse_camera_names(args.camera_names)
+    policy, stats, chunk_size = load_act(args.ckpt_dir, args.ckpt_name, camera_names, device)
+
+    if args.replan_interval > chunk_size:
+        raise ValueError(f"--replan-interval ({args.replan_interval}) must be <= checkpoint chunk_size ({chunk_size})")
+
+    env = make_env(args)
+    print("Action space:", env.action_space)
+    print("Control mode:", env.unwrapped.control_mode)
+
+    success_count = 0
+    for episode_id in range(args.num_episodes):
+        success = run_episode(env, policy, stats, camera_names, args, device, episode_id)
+        success_count += int(success)
+        total = episode_id + 1
+        success_rate = success_count / total
+        print(
+            f"Episode {episode_id}: success={success} | "
+            f"success_rate={success_rate:.3f} ({success_count}/{total})"
+        )
 
     env.close()
 
@@ -214,13 +282,18 @@ def main(args: argparse.Namespace):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt-dir", default=str(REPO_ROOT / "ckpt" / "brush"))
+    parser.add_argument("--ckpt-name", default="policy_best.ckpt")
     parser.add_argument("--replan-interval", type=int, default=30)
     parser.add_argument("--camera-names", default="base_camera,base_camera")
     parser.add_argument("--max-steps", type=int, default=300)
+    parser.add_argument("--num-episodes", type=int, default=10)
     parser.add_argument("--action-scale", type=float, default=10.0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--render-mode", default="rgb_array")
+    parser.add_argument("--save-video", action="store_true")
+    parser.add_argument("--video-dir", default=None)
+    parser.add_argument("--video-fps", type=int, default=20)
     parser.add_argument("--sim-backend", default="auto", choices=["auto", "cpu", "gpu"])
     parser.add_argument("--render-backend", default="gpu", choices=["gpu", "cpu", "none"])
     return parser
