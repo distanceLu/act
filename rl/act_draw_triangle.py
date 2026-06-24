@@ -2,11 +2,10 @@
 Minimal ACT rollout on ManiSkill DrawTriangle-v1.
 
 Example:
-    CUDA_VISIBLE_DEVICES=7 python rl/act_draw_triangle.py \
+    CUDA_VISIBLE_DEVICES=1 python rl/act_draw_triangle.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle \
-        --ckpt-name policy_epoch_1500_seed_0.ckpt \
-        --save-video \
-        --num-episodes 1
+        --num-episodes 30 \
+        --save-video 
 """
 
 import argparse
@@ -88,8 +87,8 @@ def first_env(value: np.ndarray) -> np.ndarray:
     return value
 
 
-def get_tcp_pose(obs: dict[str, Any], state_dim: int) -> np.ndarray:
-    qpos = first_env(to_numpy(obs["extra"]["tcp_pose"])).reshape(-1).astype(np.float32)
+def get_joint_qpos(obs: dict[str, Any], state_dim: int) -> np.ndarray:
+    qpos = first_env(to_numpy(obs["agent"]["qpos"])).reshape(-1).astype(np.float32)
     return qpos[:state_dim]
 
 
@@ -140,13 +139,12 @@ def postprocess_action(raw_action: np.ndarray, stats: dict[str, Any]) -> np.ndar
     return raw_action * stats["action_std"] + stats["action_mean"]
 
 
-def action_to_env_delta(act_action: np.ndarray, qpos: np.ndarray, env: gym.Env, scale: float) -> np.ndarray:
+def action_to_env_action(act_action: np.ndarray, env: gym.Env) -> np.ndarray:
     low = np.asarray(env.action_space.low, dtype=np.float32).reshape(-1)
     high = np.asarray(env.action_space.high, dtype=np.float32).reshape(-1)
 
-    delta = (act_action - qpos) * scale
     action = np.zeros_like(low)
-    action[: min(action.size, delta.size)] = delta[: min(action.size, delta.size)]
+    action[: min(action.size, act_action.size)] = act_action[: min(action.size, act_action.size)]
     return np.clip(action, low, high).reshape(env.action_space.shape)
 
 
@@ -159,7 +157,7 @@ def make_env(args: argparse.Namespace):
     return gym.make(
         "DrawTriangle-v1",
         obs_mode="rgb",
-        control_mode="pd_ee_delta_pose",
+        control_mode="pd_joint_pos",
         render_mode=render_mode,
         robot_uids="panda_stick",
         num_envs=1,
@@ -218,7 +216,7 @@ def run_episode(
 
     with torch.inference_mode():
         for t in range(args.max_steps):
-            qpos = get_tcp_pose(obs, len(stats["qpos_mean"]))
+            qpos = get_joint_qpos(obs, len(stats["qpos_mean"]))
 
             if chunk_actions is None or chunk_index >= args.replan_interval:
                 qpos_tensor = preprocess_qpos(qpos, stats).to(device)
@@ -229,7 +227,7 @@ def run_episode(
 
             raw_action = chunk_actions[chunk_index]
             act_action = postprocess_action(raw_action, stats)
-            env_action = action_to_env_delta(act_action, qpos, env, args.action_scale)
+            env_action = action_to_env_action(act_action, env)
 
             obs, reward, terminated, truncated, info = env.step(env_action)
             chunk_index += 1
@@ -284,10 +282,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ckpt-dir", default=str(REPO_ROOT / "ckpt" / "brush"))
     parser.add_argument("--ckpt-name", default="policy_best.ckpt")
     parser.add_argument("--replan-interval", type=int, default=30)
-    parser.add_argument("--camera-names", default="base_camera,base_camera")
+    parser.add_argument("--camera-names", default="base_camera")
     parser.add_argument("--max-steps", type=int, default=300)
     parser.add_argument("--num-episodes", type=int, default=10)
-    parser.add_argument("--action-scale", type=float, default=10.0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--render-mode", default="rgb_array")
