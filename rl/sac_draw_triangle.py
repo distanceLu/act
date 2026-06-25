@@ -10,10 +10,11 @@ executes 30 env.step calls, the reward is accumulated, and only the latest
 observation is stored in replay.
 
 Example:
-    CUDA_VISIBLE_DEVICES=2 python rl/sac_draw_triangle.py \
+    CUDA_VISIBLE_DEVICES=3 python rl/sac_draw_triangle.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle \
         --ckpt-name policy_best.ckpt \
         --total-timesteps 10000 \
+        --policy-lr 0.0 \
         --replan-interval 30
 """
 
@@ -23,8 +24,10 @@ import os
 import random
 import sys
 import time
+import copy
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import gymnasium as gym
@@ -53,19 +56,20 @@ from act_draw_triangle import (  # noqa: E402
     parse_camera_names,
     postprocess_action,
     preprocess_qpos,
+    run_episode as run_act_episode,
     to_numpy,
 )
 
 
 LOG_STD_MAX = 2
-LOG_STD_MIN = -8
+LOG_STD_MIN = -5
 
 
 @dataclass
 class Args:
     exp_name: str = os.path.basename(__file__)[: -len(".py")]
     """the name of this experiment"""
-    seed: int = 1
+    seed: int | None = None
     """seed of the experiment"""
     torch_deterministic: bool = True
     """if toggled, torch.backends.cudnn.deterministic=True"""
@@ -91,7 +95,7 @@ class Args:
     """number of internal env steps per SAC macro step"""
     max_episode_steps: int = 300
     """maximum internal env steps per episode"""
-    render_mode: str = "none"
+    render_mode: str = "rgb_array"
     """ManiSkill render mode; use rgb_array/human only when needed"""
     sim_backend: str = "auto"
     """ManiSkill sim backend"""
@@ -120,13 +124,23 @@ class Args:
     target_network_frequency: int = 1
     """frequency of target critic updates"""
     alpha: float = 0.2
-    """entropy regularization coefficient when --no-autotune is used"""
+    """initial entropy coefficient, or fixed coefficient when --no-autotune is used"""
     autotune: bool = True
     """automatic tuning of entropy coefficient"""
-    init_log_std: float = -4.0
+    target_entropy: float | None = None
+    """target entropy; defaults to one internal action when chunk log-prob is averaged"""
+    average_chunk_log_prob: bool = True
+    """average log_prob across the temporal chunk before SAC entropy terms"""
+    bootstrap_on_timeout: bool = True
+    """bootstrap replay targets across max_episode_steps timeouts, matching CleanRL timeout handling"""
+    init_log_std: float = -3.0
     """initial log_std for the Gaussian around ACT's chunk mean"""
     random_actions_before_learning: bool = False
     """sample random normalized chunks before learning_starts instead of ACT chunks"""
+    eval_only: bool = False
+    """run the original act_draw_triangle.py rollout path and exit"""
+    num_eval_episodes: int = 30
+    """number of episodes for --eval-only"""
 
     # Logging / checkpointing
     save_interval: int = 10000
@@ -224,54 +238,71 @@ class SACACTActor(nn.Module):
         action_low: np.ndarray,
         action_high: np.ndarray,
         init_log_std: float,
+        average_chunk_log_prob: bool,
     ):
         super().__init__()
         self.act_policy = act_policy
         self.replan_interval = replan_interval
         self.single_action_dim = action_dim
         self.macro_action_dim = replan_interval * action_dim
+        self.average_chunk_log_prob = average_chunk_log_prob
         self.log_std = nn.Parameter(torch.full((self.macro_action_dim,), float(init_log_std)))
-        self.register_buffer("action_low", torch.as_tensor(action_low.reshape(-1), dtype=torch.float32))
-        self.register_buffer("action_high", torch.as_tensor(action_high.reshape(-1), dtype=torch.float32))
+        action_low = torch.as_tensor(action_low.reshape(-1), dtype=torch.float32)
+        action_high = torch.as_tensor(action_high.reshape(-1), dtype=torch.float32)
+        self.register_buffer("action_scale", (action_high - action_low) / 2.0)
+        self.register_buffer("action_bias", (action_high + action_low) / 2.0)
 
     def forward(self, obs: ObsBatch) -> torch.Tensor:
         chunk = self.act_policy(obs.qpos, obs.image)
         chunk = chunk[:, : self.replan_interval]
-        return chunk.reshape(chunk.shape[0], -1)
+        mean = chunk.reshape(chunk.shape[0], -1)
+        low = self.action_bias - self.action_scale
+        high = self.action_bias + self.action_scale
+        return torch.max(torch.min(mean, high), low)
 
     def get_action(self, obs: ObsBatch, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        mean = self.forward(obs)
-        log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
+        mean_action = self.forward(obs)
+        mean_unit = ((mean_action - self.action_bias) / self.action_scale).clamp(-1 + 1e-6, 1 - 1e-6)
+        pre_tanh_mean = torch.atanh(mean_unit)
+        log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(pre_tanh_mean)
         std = log_std.exp()
-        dist = Normal(mean, std)
+        dist = Normal(pre_tanh_mean, std)
 
         if deterministic:
-            action = mean
-            log_prob = torch.zeros((mean.shape[0], 1), device=mean.device)
+            pre_tanh_action = pre_tanh_mean
+            log_prob = torch.zeros((pre_tanh_mean.shape[0], 1), device=pre_tanh_mean.device)
         else:
-            action = dist.rsample()
-            log_prob = dist.log_prob(action).sum(dim=1, keepdim=True)
+            pre_tanh_action = dist.rsample()
+            action_unit = torch.tanh(pre_tanh_action)
+            log_prob = dist.log_prob(pre_tanh_action)
+            log_prob -= torch.log(self.action_scale * (1 - action_unit.pow(2)) + 1e-6)
+            # Keep the entropy term on a per-internal-step scale; summing a whole chunk dominates sparse rewards.
+            log_prob = log_prob.reshape(-1, self.replan_interval, self.single_action_dim).sum(dim=2)
+            if self.average_chunk_log_prob:
+                log_prob = log_prob.mean(dim=1, keepdim=True)
+            else:
+                log_prob = log_prob.sum(dim=1, keepdim=True)
 
-        action = torch.max(torch.min(action, self.action_high), self.action_low)
-        mean = torch.max(torch.min(mean, self.action_high), self.action_low)
+        action = torch.tanh(pre_tanh_action) * self.action_scale + self.action_bias
+        mean = torch.tanh(pre_tanh_mean) * self.action_scale + self.action_bias
         return action, log_prob, mean
 
 
 class SoftQNetwork(nn.Module):
-    def __init__(self, qpos_dim: int, action_dim: int, num_cameras: int):
+    def __init__(self, act_backbone: nn.Module, qpos_dim: int, action_dim: int, num_cameras: int):
         super().__init__()
-        self.image_encoder = nn.Sequential(
-            nn.Conv2d(num_cameras * 3, 32, kernel_size=8, stride=4),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(64, 64, kernel_size=3, stride=2),
+        self.backbones = nn.ModuleList([copy.deepcopy(act_backbone) for _ in range(num_cameras)])
+        backbone_channels = int(act_backbone.num_channels)
+        self.register_buffer("image_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 1, 3, 1, 1))
+        self.register_buffer("image_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 1, 3, 1, 1))
+        self.image_down_proj = nn.Sequential(
+            nn.Conv2d(backbone_channels * num_cameras, 256, kernel_size=1),
             nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d((4, 4)),
             nn.Flatten(),
         )
         self.net = nn.Sequential(
-            nn.Linear(64 * 4 * 4 + qpos_dim + action_dim, 512),
+            nn.Linear(256 * 4 * 4 + qpos_dim + action_dim, 512),
             nn.ReLU(inplace=True),
             nn.Linear(512, 512),
             nn.ReLU(inplace=True),
@@ -279,9 +310,12 @@ class SoftQNetwork(nn.Module):
         )
 
     def forward(self, obs: ObsBatch, action: torch.Tensor) -> torch.Tensor:
-        batch_size, num_cameras, channels, height, width = obs.image.shape
-        image = obs.image.reshape(batch_size, num_cameras * channels, height, width)
-        image_features = self.image_encoder(image)
+        image = (obs.image - self.image_mean) / self.image_std
+        camera_features = []
+        for cam_id, backbone in enumerate(self.backbones):
+            features, _ = backbone(image[:, cam_id])
+            camera_features.append(features[0])
+        image_features = self.image_down_proj(torch.cat(camera_features, dim=1))
         x = torch.cat([image_features, obs.qpos, action], dim=1)
         return self.net(x)
 
@@ -290,9 +324,8 @@ def scalar(value: Any) -> float:
     return float(np.asarray(to_numpy(value)).reshape(-1)[0])
 
 
-def done_bool(terminated: Any, truncated: Any) -> bool:
-    done = np.asarray(to_numpy(terminated)) | np.asarray(to_numpy(truncated))
-    return bool(done.reshape(-1)[0])
+def flag_bool(value: Any) -> bool:
+    return bool(np.asarray(to_numpy(value)).reshape(-1)[0])
 
 
 def get_obs_np(obs: dict[str, Any], camera_names: list[str], stats: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -312,6 +345,20 @@ def obs_to_batch(obs: dict[str, np.ndarray], device: torch.device) -> ObsBatch:
     qpos = torch.as_tensor(obs["qpos"], device=device).float().unsqueeze(0)
     image = torch.as_tensor(obs["image"], device=device).float().unsqueeze(0) / 255.0
     return ObsBatch(qpos=qpos, image=image)
+
+
+def deterministic_act_action_from_raw_obs(
+    obs: dict[str, Any],
+    actor: SACACTActor,
+    stats: dict[str, Any],
+    camera_names: list[str],
+    device: torch.device,
+) -> np.ndarray:
+    qpos = get_joint_qpos(obs, len(stats["qpos_mean"]))
+    qpos_tensor = preprocess_qpos(qpos, stats).to(device)
+    image_tensor = get_image_tensor(obs, camera_names).to(device)
+    chunk = actor.act_policy(qpos_tensor, image_tensor).squeeze(0)
+    return chunk[: actor.replan_interval].detach().cpu().numpy()
 
 
 def normalized_action_bounds(env: gym.Env, stats: dict[str, Any], replan_interval: int) -> tuple[np.ndarray, np.ndarray]:
@@ -358,13 +405,14 @@ def macro_step(
     replan_interval: int,
     internal_step_count: int,
     max_episode_steps: int,
-) -> tuple[dict[str, Any], float, bool, bool, int]:
+) -> tuple[dict[str, Any], float, bool, bool, bool, int]:
     action_dim = len(stats["action_mean"])
     chunk = action_flat.reshape(replan_interval, action_dim)
     total_reward = 0.0
     success = False
     obs = None
-    done = False
+    episode_done = False
+    terminal = False
 
     for action_norm in chunk:
         act_action = postprocess_action(action_norm, stats)
@@ -374,13 +422,14 @@ def macro_step(
         total_reward += scalar(reward)
         internal_step_count += 1
         success = success or info_success(info)
-        done = done_bool(terminated, truncated) or internal_step_count >= max_episode_steps
-        if done:
+        terminal = terminal or flag_bool(terminated)
+        episode_done = terminal or flag_bool(truncated) or internal_step_count >= max_episode_steps
+        if episode_done:
             break
 
     if obs is None:
         raise RuntimeError("macro_step executed no internal steps")
-    return obs, total_reward, done, success, internal_step_count
+    return obs, total_reward, episode_done, terminal, success, internal_step_count
 
 
 def save_actor(actor: SACACTActor, output_dir: Path, global_step: int) -> None:
@@ -412,9 +461,10 @@ def main(args: Args) -> None:
         "|param|value|\n|-|-|\n%s" % "\n".join([f"|{key}|{value}|" for key, value in vars(args).items()]),
     )
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
 
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
@@ -423,12 +473,39 @@ def main(args: Args) -> None:
     act_policy, stats, chunk_size = load_act(args.ckpt_dir, args.ckpt_name, camera_names, device)
     if args.replan_interval > chunk_size:
         raise ValueError(f"--replan-interval ({args.replan_interval}) must be <= checkpoint chunk_size ({chunk_size})")
-    act_policy.train()
+    # Keep ACT dropout disabled. eval() does not freeze gradients; actor_optimizer
+    # still fine-tunes ACT parameters during SAC actor updates.
+    act_policy.eval()
 
     env = make_draw_triangle_env(args)
-    env.action_space.seed(args.seed)
+    if args.seed is not None:
+        env.action_space.seed(args.seed)
     print("Action space:", env.action_space)
     print("Control mode:", env.unwrapped.control_mode)
+
+    if args.eval_only:
+        eval_args = SimpleNamespace(
+            seed=args.seed,
+            replan_interval=args.replan_interval,
+            max_steps=args.max_episode_steps,
+            render_mode=args.render_mode,
+            save_video=False,
+            video_dir=None,
+            video_fps=20,
+            ckpt_dir=args.ckpt_dir,
+        )
+        success_count = 0
+        for episode_id in range(args.num_eval_episodes):
+            success = run_act_episode(env, act_policy, stats, camera_names, eval_args, device, episode_id)
+            success_count += int(success)
+            total = episode_id + 1
+            print(
+                f"Eval episode {episode_id}: success={success} | "
+                f"success_rate={success_count / total:.3f} ({success_count}/{total})"
+            )
+        env.close()
+        writer.close()
+        return
 
     obs_raw, _ = env.reset(seed=args.seed, options=dict(reconfigure=True))
     obs = get_obs_np(obs_raw, camera_names, stats)
@@ -445,11 +522,13 @@ def main(args: Args) -> None:
         action_low=action_low,
         action_high=action_high,
         init_log_std=args.init_log_std,
+        average_chunk_log_prob=args.average_chunk_log_prob,
     ).to(device)
-    qf1 = SoftQNetwork(qpos_dim, macro_action_dim, len(camera_names)).to(device)
-    qf2 = SoftQNetwork(qpos_dim, macro_action_dim, len(camera_names)).to(device)
-    qf1_target = SoftQNetwork(qpos_dim, macro_action_dim, len(camera_names)).to(device)
-    qf2_target = SoftQNetwork(qpos_dim, macro_action_dim, len(camera_names)).to(device)
+    act_backbone = actor.act_policy.model.backbones[0]
+    qf1 = SoftQNetwork(act_backbone, qpos_dim, macro_action_dim, len(camera_names)).to(device)
+    qf2 = SoftQNetwork(act_backbone, qpos_dim, macro_action_dim, len(camera_names)).to(device)
+    qf1_target = SoftQNetwork(act_backbone, qpos_dim, macro_action_dim, len(camera_names)).to(device)
+    qf2_target = SoftQNetwork(act_backbone, qpos_dim, macro_action_dim, len(camera_names)).to(device)
     qf1_target.load_state_dict(qf1.state_dict())
     qf2_target.load_state_dict(qf2.state_dict())
 
@@ -457,8 +536,14 @@ def main(args: Args) -> None:
     actor_optimizer = optim.Adam(actor.parameters(), lr=args.policy_lr)
 
     if args.autotune:
-        target_entropy = -float(macro_action_dim)
-        log_alpha = torch.zeros(1, requires_grad=True, device=device)
+        if args.alpha <= 0:
+            raise ValueError(f"--alpha must be positive when --autotune is enabled, got {args.alpha}")
+        if args.target_entropy is None:
+            entropy_dim = single_action_dim if args.average_chunk_log_prob else macro_action_dim
+            target_entropy = -float(entropy_dim)
+        else:
+            target_entropy = float(args.target_entropy)
+        log_alpha = torch.tensor([np.log(args.alpha)], dtype=torch.float32, requires_grad=True, device=device)
         alpha = log_alpha.exp().item()
         a_optimizer = optim.Adam([log_alpha], lr=args.q_lr)
     else:
@@ -466,6 +551,11 @@ def main(args: Args) -> None:
         log_alpha = None
         alpha = args.alpha
         a_optimizer = None
+
+    print(
+        f"Entropy setup: alpha={alpha:.4g}, target_entropy={target_entropy}, "
+        f"average_chunk_log_prob={args.average_chunk_log_prob}"
+    )
 
     rb = DrawTriangleReplayBuffer(
         args.buffer_size,
@@ -493,11 +583,16 @@ def main(args: Args) -> None:
                 (args.replan_interval, single_action_dim),
             )
         else:
-            with torch.no_grad():
-                action_tensor, _, _ = actor.get_action(obs_to_batch(obs, device))
-            action = action_tensor.squeeze(0).cpu().numpy().reshape(args.replan_interval, single_action_dim)
+            deterministic_action = args.policy_lr == 0.0 or global_step < args.learning_starts
+            if deterministic_action:
+                with torch.inference_mode():
+                    action = deterministic_act_action_from_raw_obs(obs_raw, actor, stats, camera_names, device)
+            else:
+                with torch.no_grad():
+                    action_tensor, _, _ = actor.get_action(obs_to_batch(obs, device))
+                action = action_tensor.squeeze(0).cpu().numpy().reshape(args.replan_interval, single_action_dim)
 
-        next_obs_raw, reward, done, success, episode_internal_len = macro_step(
+        next_obs_raw, reward, done, terminal, success, episode_internal_len = macro_step(
             env,
             action.reshape(-1),
             stats,
@@ -506,11 +601,13 @@ def main(args: Args) -> None:
             args.max_episode_steps,
         )
         next_obs = get_obs_np(next_obs_raw, camera_names, stats)
-        rb.add(obs, next_obs, action.reshape(-1), reward, done)
+        replay_done = terminal or (done and not args.bootstrap_on_timeout)
+        rb.add(obs, next_obs, action.reshape(-1), reward, replay_done)
 
         episode_return += reward
         episode_macro_len += 1
         episode_success = episode_success or success
+        obs_raw = next_obs_raw
         obs = next_obs
 
         if done:
@@ -534,7 +631,8 @@ def main(args: Args) -> None:
             episode_macro_len = 0
             episode_internal_len = 0
             episode_success = False
-            obs_raw, _ = env.reset(seed=args.seed + episode_id, options=dict(reconfigure=True))
+            seed = None if args.seed is None else args.seed + episode_id
+            obs_raw, _ = env.reset(seed=seed, options=dict(reconfigure=True))
             obs = get_obs_np(obs_raw, camera_names, stats)
 
         if global_step > args.learning_starts and rb.size() >= args.batch_size:
@@ -592,6 +690,7 @@ def main(args: Args) -> None:
                 writer.add_scalar("losses/qf_loss", qf_loss.item() / 2.0, global_step)
                 writer.add_scalar("losses/actor_loss", actor_loss.item(), global_step)
                 writer.add_scalar("losses/actor_log_std_mean", actor.log_std.mean().item(), global_step)
+                writer.add_scalar("losses/log_pi", log_pi.mean().item(), global_step)
                 writer.add_scalar("losses/alpha", alpha, global_step)
                 sps = int((global_step + 1) / (time.time() - start_time))
                 print("SPS:", sps)
