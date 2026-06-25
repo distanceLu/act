@@ -18,6 +18,7 @@ import torch
 from torch.nn import functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CKPT_DIR = Path(__file__).resolve().parent / "__pycache__" / "brush_policy_3cam"
 WORKSPACE_ROOT = REPO_ROOT.parent
 ROS2_WS = WORKSPACE_ROOT / "ros2_ws"
 if str(REPO_ROOT) not in sys.path:
@@ -591,7 +592,7 @@ def run(args: argparse.Namespace) -> int:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ACT brush policy real-robot inference")
     parser.add_argument("--task_name", default="brush_tool_pose_2026_06_15")
-    parser.add_argument("--ckpt_dir", default="/mnt/data/lcx/act/ckpt/brush")
+    parser.add_argument("--ckpt_dir", default=str(DEFAULT_CKPT_DIR))
     parser.add_argument("--ckpt_name", default="policy_best.ckpt")
     parser.add_argument("--policy_class", default="ACT", choices=["ACT", "CNNMLP"])
     parser.add_argument("--device", default="cuda")

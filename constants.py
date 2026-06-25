@@ -9,7 +9,7 @@ TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {
         'dataset_dir': BRUSH_HDF5_DATA_DIR,
         'raw_dataset_dir': BRUSH_RAW_DATA_DIR,
-        'num_episodes': 2,
+        'num_episodes': 22,
         'episode_len': None,
         'state_dim': 6,
         'camera_names': ['pool', 'scan_2d', 'paper_aruco'],
