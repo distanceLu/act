@@ -2,6 +2,8 @@
 
 本文档记录当前已经跑通的三目（熔池 + 3D 2D + 纸面 ArUco）训练链路，以及实机推理链路。
 
+> **仅做训练（按日期文件夹全部轨迹）**：见专用教程 [`TRAIN_BRUSH.md`](TRAIN_BRUSH.md)。
+
 ```text
 三目训练：采集 -> HDF5 转换 -> ACT 训练 -> 前向测试
 实机 Infer：ROS 观测桥 -> infer -> 安全盒 -> /mov_jog
@@ -179,14 +181,20 @@ ln -sfn /media/shugen/LcxDisk/checkpoint/brush_policy \
 
 ---
 
-## B. 实机 Infer 流程
+## B. 三目实机推理运动方法
 
 实机推理核心原则：
 
 ```text
-infer 只负责推理
+infer 只负责推理（读三相机 + TCP，输出 target）
 workspace_safety.py 负责安全过滤和执行 /mov_jog
 ROS2 节点和 ACT infer 分开运行，避免 Python 版本冲突
+```
+
+推荐整体顺序：
+
+```text
+（可选）绕安全区巡检 -> dry-run 验证链路 -> 正式三目 infer 运动
 ```
 
 ### B.0 当前架构
@@ -211,6 +219,7 @@ ROS2 Jazzy / system Python 3.12
 
   robot_observation_bridge.py
     -> 读取 /tool_pos、/pool_camera/image_raw、/scan/image_raw
+    -> 直接打开 USB /dev/video0 作为 paper_aruco（缩放为 320x256）
     -> 向 infer 提供 tcp://127.0.0.1:5554
 
   workspace_safety.py serve-zmq-filter
@@ -228,6 +237,63 @@ ROS2 Jazzy / system Python 3.12
 ```bash
 conda deactivate
 ```
+
+### B.0.1 每步推理运动在做什么
+
+每一拍 `infer` 循环（`--max_timesteps N` 共 N 拍）：
+
+```text
+1. 向 observation bridge (5554) 请求观测，并触发 /capture_2d 刷新 scan_2d
+2. bridge 返回：pose + pool + scan_2d + paper_aruco（三路相机缺一不可）
+3. GPU 上 ACT 三目 forward，得到 6D TCP target
+4. 可选：target_delta_gain 放大 xyz 位移（调试期常用）
+5. 将 target 经 ZMQ (5555) 发给安全盒
+6. 安全盒检查工作区、单步幅度后，调用 /mov_jog 驱动机械臂
+7. 记录 CSV（若指定 --record_targets_csv）
+```
+
+数据流：
+
+```text
+三相机 + /tool_pos
+  -> robot_observation_bridge (5554)
+  -> infer_brush_robot.py (aloha)
+  -> workspace_safety.py (5555)
+  -> /mov_jog
+  -> 机械臂运动
+```
+
+### B.0.2 （可选）infer 前绕安全区巡检
+
+若希望先确认机械臂能在安全区内运动，可**只启动机器人驱动**后跑巡检（不需要相机、bridge、infer）：
+
+```bash
+cd /home/shugen/yanjie/ros2_ws
+conda deactivate
+source /opt/ros/jazzy/setup.bash
+source install/local_setup.bash
+
+# 先确认驱动已启动，/tool_pos 和 /mov_jog 可用
+
+# 仅校验路径（不运动）
+python3 scripts/workspace_safety.py run-inspection \
+  --workspace scripts/workspace_limits.json \
+  --waypoints scripts/workspace_inspection_waypoints.csv \
+  --skip-current-check
+
+# 实机沿安全区关键点运动（示教器低速、急停就绪）
+python3 scripts/workspace_safety.py run-inspection \
+  --workspace scripts/workspace_limits.json \
+  --waypoints scripts/workspace_inspection_waypoints.csv \
+  --service /mov_jog \
+  --allow-entry-from-raw \
+  --entry-tolerance-mm 1 \
+  --execute
+```
+
+巡检结束后机械臂会停在最后一个 waypoint；若与训练轨迹起点相差较大，建议先回到接近训练起点的位姿，再启动三目 infer。
+
+巡检与 infer **不要同时占用运动通道**：巡检直连 `/mov_jog`，infer 走 `serve-zmq-filter`。
 
 ## B.1 启动机器人驱动
 
@@ -336,15 +402,20 @@ python3 scripts/robot_observation_bridge.py \
   --capture-scan \
   --capture-2d-service /capture_2d \
   --capture-service-timeout-sec 5.0 \
-  --capture-timeout-sec 10.0
+  --capture-timeout-sec 10.0 \
+  --camera-names pool scan_2d paper_aruco \
+  --paper-camera-device /dev/video0 \
+  --paper-camera-hz 15.0
 ```
 
 注意：
 
 - 必须加 `--capture-scan`，否则 bridge 不会主动触发 `/capture_2d`。
+- 三目 infer 需要 `paper_aruco`，bridge 会直接打开 USB 纸面相机并把画面缩放为训练用的 `320x256` 后通过 ZMQ 返回。
+- 三目 infer 时不要再让 `run_infer_brush_robot.sh` 旁路启动纸面相机采集，否则会和 bridge 抢占 `/dev/video0`。
 - 当前脚本版本不支持 `--scan-refresh-period-sec` 和 `--executor-threads`，不要加这两个参数。
 - 如果状态里只有 `observed=['pool']`，但还没有 infer 请求，这是正常的。
-- infer 开始请求后，应能看到 `observed` 包含 `pool`、`scan_2d`，并且不再报 `MISSING_OBSERVATION: pose`。
+- infer 开始请求后，应能看到 `observed` 包含 `pose`、`pool`、`scan_2d`、`paper_aruco`，并且不再报 `MISSING_OBSERVATION`。
 
 如果 infer 报：
 
@@ -394,7 +465,7 @@ cd /home/shugen/yanjie/act
 conda activate aloha
 
 # 默认加载 scripts/__pycache__/brush_policy_3cam（三目权重软链接）
-bash scripts/run_infer_brush_robot.sh \
+PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh \
   --io_backend zmq \
   --observation_zmq tcp://127.0.0.1:5554 \
   --target_zmq tcp://127.0.0.1:5555 \
@@ -408,7 +479,13 @@ bash scripts/run_infer_brush_robot.sh \
   --record_targets_csv /tmp/infer_targets_gain10.csv
 ```
 
-运行 `scripts/run_infer_brush_robot.sh` 时，脚本会默认同时启动工控机 USB 相机的纸张 ArUco 数据采集。采集结果按训练数据格式保存到：
+运行 `scripts/run_infer_brush_robot.sh` 时，脚本默认会同时启动工控机 USB 相机的纸张 ArUco 数据采集。**三目实机 infer 时必须关闭这个旁路采集**，因为 `robot_observation_bridge.py` 已经直接打开同一个 `/dev/video0` 给模型提供 `paper_aruco` 图像：
+
+```bash
+PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh ...
+```
+
+如果只是想旁路记录纸面相机图像，而不让 bridge 使用纸面相机，才保持默认采集开启。旁路采集结果按训练数据格式保存到：
 
 ```text
 /home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
@@ -422,12 +499,6 @@ bash scripts/run_infer_brush_robot.sh \
 
 ```text
 当天微秒时间戳.计数.jpg
-```
-
-如果本次 infer 不需要纸张相机采集，可以关闭：
-
-```bash
-PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh ...
 ```
 
 常用可调参数：
@@ -477,62 +548,155 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
   --block
 ```
 
-然后在 ACT 终端运行 infer。第一次正式执行建议仍只跑 `10` 步：
+然后在 ACT 终端运行 infer。
+
+### B.7.1 推荐实机命令（三目，已验证可运动）
+
+第一次正式执行建议 `--max_timesteps 10`；确认方向与幅度合理后，再用下面这条较长运行：
 
 ```bash
 cd /home/shugen/yanjie/act
 conda activate aloha
 
-# 默认加载 scripts/__pycache__/brush_policy_3cam（三目权重软链接）
-bash scripts/run_infer_brush_robot.sh \
+export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
+
+PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh \
   --io_backend zmq \
   --observation_zmq tcp://127.0.0.1:5554 \
   --target_zmq tcp://127.0.0.1:5555 \
-  --max_timesteps 10 \
+  --max_timesteps 50 \
   --device cuda \
   --capture_scan \
   --observation_timeout_sec 20 \
   --debug_chunk \
-  --target_delta_gain 10 \
+  --target_delta_gain 5 \
   --max_amplified_step_m 0.01 \
-  --record_targets_csv /tmp/infer_targets_gain10_real.csv
+  --record_targets_csv /tmp/infer_3cam_real.csv
 ```
 
-确认机械臂运动安全、方向合理、位移可见后，再把 `--max_timesteps` 增加到 `100（一般五十步足够完成一次运行）` 或更多。
+验收标准：
 
-## B.8 关于 target_delta_gain
+```text
+infer 终端：相机: ['pool', 'scan_2d', 'paper_aruco']，逐步打印 target
+bridge 终端：observed 含 pose, pool, scan_2d, paper_aruco
+安全盒终端：已转发安全目标；accepted 持续增加
+机械臂：有可见位移，方向合理
+```
 
-当前模型原始 action chunk 很小，通常单步只有 `1 mm` 以内。为了确认完整链路和机械臂执行能力，短期调试使用：
+参数含义见 **B.8**。
+
+## B.8 Infer 参数说明
+
+### B.8.1 Shell 环境变量
+
+| 变量 | 推荐值 | 含义 |
+|------|--------|------|
+| `PAPER_ARUCO_COLLECT` | `0` | 关闭 infer 旁路纸面采集，避免与 bridge 抢 `/dev/video0` |
+| `BRUSH_CKPT_DIR` | `.../brush_policy_3cam` | 三目权重目录 |
+
+### B.8.2 常用 infer 参数
+
+| 参数 | 示例 | 含义 |
+|------|------|------|
+| `--io_backend` | `zmq` | 经 ZMQ 读观测、发 target，不在 aloha 里跑 ROS2 |
+| `--observation_zmq` | `tcp://127.0.0.1:5554` | observation bridge 地址 |
+| `--target_zmq` | `tcp://127.0.0.1:5555` | 安全盒地址；设置后 infer 不直接调 `/mov_jog` |
+| `--max_timesteps` | `10` / `50` | 推理并发送的步数 |
+| `--device` | `cuda` | GPU 推理 |
+| `--capture_scan` | 开启 | 每步触发 `/capture_2d` 刷新 `scan_2d` |
+| `--observation_timeout_sec` | `20` | 等待 pose + 三相机图的最长时间（秒） |
+| `--debug_chunk` | 开启 | 打印 ACT 输出的 action chunk 空间跨度 |
+| `--target_delta_gain` | `5` | 放大相对第一步的 xyz 位移（姿态不放大） |
+| `--max_amplified_step_m` | `0.01` | gain 后相邻两步 xyz 最大 10 mm |
+| `--record_targets_csv` | `/tmp/...csv` | 记录每步最终 target |
+
+脚本 `run_infer_brush_robot.sh` 还会默认带上（须与训练一致）：
+
+```text
+--task_name brush_tool_pose_2026_06_15
+--ckpt_dir brush_policy_3cam
+--policy_class ACT
+--chunk_size 30
+--kl_weight 10 --hidden_dim 512 --dim_feedforward 3200
+```
+
+### B.8.3 关于 target_delta_gain
+
+当前模型原始 action chunk 很小，通常单步只有 `1 mm` 以内。调试期使用：
 
 ```bash
---target_delta_gain 10
+--target_delta_gain 5
 --max_amplified_step_m 0.01
 ```
 
-这表示：
+含义：
 
-- 只放大 `x/y/z` 位置偏移。
-- 姿态 `rx/ry/rz` 不按该参数放大。
-- 放大后的最大单步被限制在 `10 mm`。
-- 安全盒子仍会用 `--max-step-m 0.011` 和 workspace 检查最终目标。
+- 只放大 `x/y/z`，`rx/ry/rz` 不放大。
+- 以第一步 target 为 anchor，后续步放大相对位移。
+- 相邻两步 xyz 最多 10 mm；安全盒还会用 workspace 和 `--max-step-m` 再过滤。
 
-看到 infer 输出：
+看到 infer 输出 `DEBUG target_delta_gain: gain=5.00` 说明放大生效。
 
-```text
-DEBUG target_delta_gain: gain=10.00
+效果稳定后逐步降低：`10 -> 5 -> 2 -> 1`，最终尽量不用 gain。
+
+## B.9 如何确认三目都在参与推理
+
+| 检查项 | 期望 |
+|--------|------|
+| infer 启动日志 | `相机: ['pool', 'scan_2d', 'paper_aruco']` |
+| bridge 状态 | `observed=['pose', 'pool', 'paper_aruco', 'scan_2d']` |
+| infer 能连续出 target | 缺任一路会报 `MISSING_OBSERVATION` 并停止 |
+| 离线前向 | `image shape: (1, 3, 3, 256, 320)`（中间 `3` 为相机数） |
+
+**Ablation 验证（最强）：** infer 运行时遮住纸面 USB 相机，应出现 `MISSING_OBSERVATION: paper_aruco` 或 observation 超时；放开后恢复。
+
+**一次性抓取 ZMQ 三路图：**
+
+```bash
+cd /home/shugen/yanjie/act && conda activate aloha
+python3 - <<'PY'
+import zmq, cv2, numpy as np
+s = zmq.Context().socket(zmq.REQ)
+s.connect("tcp://127.0.0.1:5554")
+s.send_json({"capture_scan": True})
+r = s.recv_pyobj()
+print("ok:", r.get("ok"), r.get("message"))
+for name in ["pool", "scan_2d", "paper_aruco"]:
+    img = r["images"][name]
+    h, w = img["height"], img["width"]
+    bgr = np.frombuffer(bytes(img["data"]), np.uint8).reshape(h, w, 3)
+    cv2.imwrite(f"/tmp/zmq_{name}.jpg", bgr)
+    print(name, h, "x", w, "-> /tmp/zmq_{}.jpg".format(name))
+PY
 ```
 
-说明放大逻辑正在生效。
+注意：`training_data_collect` 里 `paper_aruco=0` 是**采集会话**计数，与 infer 无关；三目 infer 时 `PAPER_ARUCO_COLLECT=0`，纸面图由 bridge 供给模型。
 
-正式收敛后，建议逐步降低：
+## B.10 安全区与 OUT_OF_WORKSPACE
+
+若安全盒频繁报：
 
 ```text
-10 -> 5 -> 2 -> 1
+丢弃 infer 目标: OUT_OF_WORKSPACE: z_local below ...
 ```
 
-最终应尽量不用 debug 放大，而通过更合理的数据和模型训练得到可执行幅度。
+说明模型 target 超出 `scripts/workspace_limits.json` 的有效范围。可编辑 `position_limits`，各轴向外扩 **0.03 m（3 cm）**，例如 z：
 
-## B.9 运行顺序总表
+```json
+"z": [-0.169019, 0.105017]
+```
+
+（在原 `[-0.139019, 0.075017]` 基础上各扩 3 cm。）
+
+改完后**重启** `serve-zmq-filter`（不热加载）。验证：
+
+```bash
+python3 scripts/workspace_safety.py describe --workspace scripts/workspace_limits.json
+```
+
+同时可适当降低 `--target_delta_gain`，减轻模型往边界外推的趋势。
+
+## B.11 运行顺序总表
 
 建议按以下终端顺序启动：
 
@@ -559,7 +723,7 @@ accepted > 0
 rejected = 0
 ```
 
-## B.10 常见问题
+## B.12 常见问题
 
 ### `ModuleNotFoundError: rclpy._rclpy_pybind11`
 
@@ -614,6 +778,18 @@ ros2 service call /capture_2d std_srvs/srv/Trigger {}
 --capture-2d-service /capture_2d
 ```
 
+### `MISSING_OBSERVATION: paper_aruco`
+
+纸面 USB 相机未接入 bridge 或被占用。检查：
+
+- bridge 启动参数含 `--camera-names pool scan_2d paper_aruco`
+- bridge 日志有 `paper_aruco camera started`
+- infer 使用 `PAPER_ARUCO_COLLECT=0`，不要与 `paper_aruco_localize.py --collect` 同时抢 `/dev/video0`
+
+### `OUT_OF_WORKSPACE`
+
+见 **B.10**。可扩 workspace 或降低 `target_delta_gain`。
+
 ### `Address already in use`
 
 ZMQ 端口被旧进程占用。停止旧的 `robot_observation_bridge.py` 或 `workspace_safety.py` 后重试。
@@ -651,7 +827,7 @@ ZMQ 端口被旧进程占用。停止旧的 `robot_observation_bridge.py` 或 `w
 已转发安全目标
 ```
 
-## B.11 后续训练建议
+## B.13 后续训练建议
 
 当前流程已经证明模型可以通过 ZMQ 和安全盒子驱动实机运动。下一步如果要提升模型本身效果，建议优先检查训练数据目标定义。
 

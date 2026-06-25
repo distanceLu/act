@@ -548,7 +548,7 @@ class SimEnvGymWrapper(gym.Env):
         terminated = bool(ts.last())
         truncated = self.step_count >= self.episode_len
         info = {"is_success": success}
-        return obs, reward, terminated, truncated, info
+        return obs, reward * 0.001, terminated, truncated, info
 
     def render(self):
         return self.env._physics.render(height=480, width=640, camera_id="angle")

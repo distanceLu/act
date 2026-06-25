@@ -45,6 +45,12 @@ def parse_args():
     parser.add_argument("--raw_dir", default=BRUSH_RAW_DATA_DIR, help="Local raw data dir, e.g. .../data_collect/2026-06-15")
     parser.add_argument("--out_dir", default=BRUSH_HDF5_DATA_DIR, help="Output ACT HDF5 dataset dir")
     parser.add_argument("--max_sessions", type=int, default=None, help="Convert only the first N sessions")
+    parser.add_argument(
+        "--start_episode",
+        type=int,
+        default=0,
+        help="Skip sessions before this episode index (resume conversion without redoing earlier episodes)",
+    )
     parser.add_argument("--timestamp_scale", type=float, default=1e-6, help="Multiply raw timestamps by this to get seconds")
     parser.add_argument("--compression", default="lzf", choices=["none", "lzf", "gzip"], help="HDF5 image compression")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing episode files")
@@ -284,6 +290,74 @@ def write_csv(path, rows, fieldnames):
             writer.writerow({field: row.get(field, "") for field in fieldnames})
 
 
+def load_quality_report_rows(out_dir):
+    report_path = out_dir / "quality_report.csv"
+    if not report_path.is_file():
+        return {}
+    rows = {}
+    with open(report_path, newline="") as f:
+        for row in csv.DictReader(f):
+            rows[int(row["episode_id"])] = row
+    return rows
+
+
+def coerce_quality_row(row):
+    numeric_fields = {
+        "episode_id",
+        "T",
+        "pool_jpg",
+        "scan_2d_jpg",
+        "paper_aruco_jpg",
+        "tool_pose_rows",
+        "csv_header_rows",
+        "csv_bad_rows",
+        "scan_2d_repeat_count",
+        "unique_scan_2d_frames",
+        "paper_aruco_repeat_count",
+        "unique_paper_aruco_frames",
+    }
+    float_fields = {
+        "pool_to_tool_pose_max_dt_sec",
+        "pool_to_tool_pose_mean_dt_sec",
+        "pool_to_scan_2d_max_dt_sec",
+        "pool_to_scan_2d_mean_dt_sec",
+        "pool_to_paper_aruco_max_dt_sec",
+        "pool_to_paper_aruco_mean_dt_sec",
+    }
+    coerced = dict(row)
+    for field in numeric_fields:
+        if field in coerced and coerced[field] != "":
+            coerced[field] = int(float(coerced[field]))
+    for field in float_fields:
+        if field in coerced and coerced[field] != "":
+            coerced[field] = float(coerced[field])
+    return coerced
+
+
+def load_existing_episode_quality(episode_idx, session_dir, out_dir, cached_rows):
+    if episode_idx in cached_rows:
+        return coerce_quality_row(cached_rows[episode_idx])
+
+    out_path = out_dir / f"episode_{episode_idx}.hdf5"
+    if not out_path.is_file():
+        raise FileNotFoundError(
+            f"episode_{episode_idx}.hdf5 not found in {out_dir}. "
+            f"Either convert it first or lower --start_episode."
+        )
+
+    with h5py.File(out_path, "r") as f:
+        episode_len = int(f["/observations/qpos"].shape[0])
+
+    session = f"{session_dir.parent.name}/{session_dir.name}"
+    return {
+        "episode_id": episode_idx,
+        "session": session,
+        "status": "success",
+        "T": episode_len,
+        "hdf5_path": str(out_path),
+    }
+
+
 def main():
     args = parse_args()
     raw_dir = Path(args.raw_dir)
@@ -295,9 +369,35 @@ def main():
         session_dirs = session_dirs[:args.max_sessions]
     if not session_dirs:
         raise FileNotFoundError(f"No session directories found in {raw_dir}")
+    if args.start_episode < 0:
+        raise ValueError("--start_episode must be >= 0")
+    if args.start_episode >= len(session_dirs):
+        raise ValueError(
+            f"--start_episode={args.start_episode} but only {len(session_dirs)} sessions found in {raw_dir}"
+        )
 
+    cached_rows = load_quality_report_rows(out_dir)
     quality_rows = []
+    converted_count = 0
+    skipped_count = 0
     for episode_idx, session_dir in enumerate(session_dirs):
+        out_path = out_dir / f"episode_{episode_idx}.hdf5"
+        if episode_idx < args.start_episode:
+            print(f"Skipping episode_{episode_idx} (already converted): {session_dir}")
+            quality_rows.append(load_existing_episode_quality(
+                episode_idx, session_dir, out_dir, cached_rows,
+            ))
+            skipped_count += 1
+            continue
+
+        if out_path.exists() and not args.overwrite:
+            print(f"Skipping episode_{episode_idx} (exists, pass --overwrite to replace): {session_dir}")
+            quality_rows.append(load_existing_episode_quality(
+                episode_idx, session_dir, out_dir, cached_rows,
+            ))
+            skipped_count += 1
+            continue
+
         print(f"Converting episode_{episode_idx}: {session_dir}")
         quality_rows.append(convert_session(
             episode_idx,
@@ -307,6 +407,7 @@ def main():
             args.compression,
             args.overwrite,
         ))
+        converted_count += 1
 
     manifest_fields = ["episode_id", "session", "status", "hdf5_path", "T"]
     quality_fields = [
@@ -358,7 +459,7 @@ def main():
     with open(out_dir / "metadata.json", "w") as f:
         json.dump(metadata, f, indent=2)
 
-    print(f"Converted {len(quality_rows)} episodes to {out_dir}")
+    print(f"Converted {converted_count} new episodes, skipped {skipped_count}, total {len(quality_rows)} in {out_dir}")
 
 
 if __name__ == "__main__":
