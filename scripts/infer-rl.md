@@ -197,7 +197,80 @@ ROS2 节点和 ACT infer 分开运行，避免 Python 版本冲突
 （可选）绕安全区巡检 -> dry-run 验证链路 -> 正式三目 infer 运动
 ```
 
-### B.0 当前架构
+### B.0 一键启动（推荐，最省事）
+
+`ros2_ws/scripts/run_infer_3cam.sh` 把三目推理的全部步骤合并到一个 tmux 会话，自动按顺序启动 6 个窗口，无需手动开多个终端。
+
+**先 dry-run 验证链路（机械臂不动）：**
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh dry-run
+```
+
+**正式执行（机械臂会动）：**
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh
+```
+
+tmux 会话 `brush_infer_3cam` 包含窗口：
+
+| 窗口 | 作用 | 启动延时 |
+|------|------|----------|
+| `robot` | `robot_driver_bridge_node`，提供 `/tool_pos`、`/mov_jog` | 0s |
+| `scan` | 3D 相机 `scan3d_camera.launch.py` | 3s |
+| `pool` | 熔池相机 `pool_camera.launch.py` | 3s |
+| `bridge` | `robot_observation_bridge.py`（含 `paper_aruco` USB 相机） | 8s |
+| `safety` | `workspace_safety.py serve-zmq-filter` | 10s |
+| `infer` | `run_infer_brush_robot.sh`（aloha 环境，三目 ACT） | 12s |
+| `info` | 参数与使用说明 | — |
+
+约 12 秒后 infer 自动开始。各窗口带 `sleep` 是为了等待上一级就绪，**不要手动跳过**。
+
+tmux 操作（与采集脚本一致）：
+
+```text
+Ctrl+B 然后 D      退出但不停止
+Ctrl+B 然后 W      切换窗口
+```
+
+重新进入：
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh attach
+```
+
+停止全部：
+
+```bash
+/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh kill
+```
+
+常用环境变量（按需覆盖）：
+
+```bash
+INFER_MAX_TIMESTEPS=10 \
+INFER_TARGET_DELTA_GAIN=5 \
+INFER_MAX_AMPLIFIED_STEP=0.01 \
+BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam \
+ROS_DOMAIN_ID=9 \
+PAPER_CAMERA_DEVICE=/dev/video0 \
+PAPER_CAMERA_HZ=15.0 \
+SAFETY_MAX_STEP_M=0.15 \
+INFER_RECORD_CSV=/tmp/infer_3cam.csv \
+  /home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh
+```
+
+注意事项：
+
+- 脚本默认 `PAPER_ARUCO_COLLECT=0`，纸面图由 bridge 提供，不会与 infer 抢 `/dev/video0`。
+- dry-run 与正式执行使用**不同的 safety 窗口**；切换模式需 `kill` 后重跑，不要在同一会话内改。
+- 首次务必先 `dry-run`，确认 `bridge` 出现 `observed=[pose, pool, paper_aruco, scan_2d]`、`safety` 出现 `accepted > 0`，再正式执行。
+- 若 `OUT_OF_WORKSPACE` 过多，见 B.10 扩安全区或降低 `INFER_TARGET_DELTA_GAIN`。
+
+下面 B.0.1 起是各窗口的**手动**启动方式（一键脚本内部即按此顺序执行；手动方式用于排查问题）。
+
+### B.0.1 当前架构
 
 ```text
 ACT / aloha / Python 3.8
@@ -238,7 +311,7 @@ ROS2 Jazzy / system Python 3.12
 conda deactivate
 ```
 
-### B.0.1 每步推理运动在做什么
+### B.0.2 每步推理运动在做什么
 
 每一拍 `infer` 循环（`--max_timesteps N` 共 N 拍）：
 
@@ -263,7 +336,7 @@ conda deactivate
   -> 机械臂运动
 ```
 
-### B.0.2 （可选）infer 前绕安全区巡检
+### B.0.3 （可选）infer 前绕安全区巡检
 
 若希望先确认机械臂能在安全区内运动，可**只启动机器人驱动**后跑巡检（不需要相机、bridge、infer）：
 
@@ -443,7 +516,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
   --pose-topic /tool_pos \
   --real-service /mov_jog \
   --zmq-bind tcp://127.0.0.1:5555 \
-  --max-step-m 0.06 \
+  --max-step-m 0.15 \
   --max-target-age-sec 2.0 \
   --block \
   --dry-run
@@ -543,7 +616,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
   --pose-topic /tool_pos \
   --real-service /mov_jog \
   --zmq-bind tcp://127.0.0.1:5555 \
-  --max-step-m 0.06 \
+  --max-step-m 0.15 \
   --max-target-age-sec 2.0 \
   --block
 ```

@@ -29,6 +29,7 @@ class EpisodicDataset(torch.utils.data.Dataset):
         dataset_path = os.path.join(self.dataset_dir, f'episode_{episode_id}.hdf5')
         with h5py.File(dataset_path, 'r') as root:
             is_sim = root.attrs['sim']
+            task_id = int(root.attrs['task_id']) if 'task_id' in root.attrs else 0
             original_action_shape = root['/action'].shape
             episode_len = original_action_shape[0]
             action_dim = original_action_shape[1]
@@ -78,7 +79,9 @@ class EpisodicDataset(torch.utils.data.Dataset):
         action_data = (action_data - self.norm_stats["action_mean"]) / self.norm_stats["action_std"]
         qpos_data = (qpos_data - self.norm_stats["qpos_mean"]) / self.norm_stats["qpos_std"]
 
-        return image_data, qpos_data, action_data, is_pad
+        task_id_data = torch.tensor(task_id, dtype=torch.long)
+
+        return image_data, qpos_data, action_data, is_pad, task_id_data
 
 
 def get_norm_stats(dataset_dir, num_episodes):

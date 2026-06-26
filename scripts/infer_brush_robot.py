@@ -369,11 +369,12 @@ class ZmqTargetPublisher:
         self.socket.setsockopt(zmq.LINGER, 0)
         self.socket.connect(endpoint)
 
-    def send_target(self, seq: int, pose: np.ndarray) -> None:
+    def send_target(self, seq: int, pose: np.ndarray, run_id: int) -> None:
         try:
             self.socket.send_json(
                 {
                     "version": 1,
+                    "run_id": int(run_id),
                     "seq": int(seq),
                     "timestamp": time.time(),
                     "target_type": "tcp_pose_abs",
@@ -403,6 +404,7 @@ def build_policy_config(args: argparse.Namespace, camera_names: list[str], state
             "nheads": 8,
             "camera_names": camera_names,
             "state_dim": state_dim,
+            "num_tasks": args.num_tasks,
         }
     if args.policy_class == "CNNMLP":
         return {
@@ -427,11 +429,23 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
     task_config = TASK_CONFIGS[args.task_name]
     camera_names = task_config["camera_names"]
     state_dim = int(task_config.get("state_dim", 14))
+
+    # detect task-conditioning size from the checkpoint so the user need not pass --num_tasks
+    raw_state_dict = torch.load(ckpt_path, map_location=device)
+    detected_num_tasks = 0
+    if "model.task_embed.weight" in raw_state_dict:
+        detected_num_tasks = int(raw_state_dict["model.task_embed.weight"].shape[0])
+    if args.num_tasks <= 0:
+        args.num_tasks = detected_num_tasks
+    elif detected_num_tasks and args.num_tasks != detected_num_tasks:
+        raise RuntimeError(
+            f"--num_tasks={args.num_tasks} 与权重内 task_embed 行数({detected_num_tasks})不一致"
+        )
+
     policy_config = build_policy_config(args, camera_names, state_dim)
 
     policy = make_policy(args.policy_class, policy_config)
-    state_dict = torch.load(ckpt_path, map_location=device)
-    policy.load_state_dict(state_dict)
+    policy.load_state_dict(raw_state_dict)
     policy.to(device)
     policy.eval()
 
@@ -469,12 +483,13 @@ def infer_action(
     args: argparse.Namespace,
     runtime: dict[str, Any],
 ) -> torch.Tensor:
+    task_id = runtime.get("task_id")
     if args.policy_class == "CNNMLP":
         return policy(qpos, image)
 
     query_frequency = runtime["query_frequency"]
     if t % query_frequency == 0:
-        runtime["all_actions"] = policy(qpos, image)
+        runtime["all_actions"] = policy(qpos, image, task_id=task_id)
         runtime["last_forward_t"] = t
 
     if not args.temporal_agg:
@@ -539,6 +554,18 @@ def run(args: argparse.Namespace) -> int:
 
         query_frequency = meta["policy_config"]["num_queries"]
         runtime: dict[str, Any] = {"query_frequency": query_frequency}
+        num_tasks = meta["policy_config"].get("num_tasks", 0)
+        if num_tasks > 0:
+            if not (0 <= args.task_id < num_tasks):
+                raise RuntimeError(
+                    f"--task_id={args.task_id} 超出范围 [0, {num_tasks})；该权重训练时 num_tasks={num_tasks}"
+                )
+            runtime["task_id"] = torch.tensor([args.task_id], dtype=torch.long, device=device)
+            print(f"任务条件化已启用: task_id={args.task_id} (num_tasks={num_tasks})")
+        else:
+            runtime["task_id"] = None
+            if args.task_id != 0:
+                print(f"警告: 指定了 --task_id={args.task_id}，但该权重未启用任务条件化(num_tasks=0)，将忽略")
         if args.temporal_agg:
             runtime["query_frequency"] = 1
             runtime["num_queries"] = query_frequency
@@ -548,6 +575,8 @@ def run(args: argparse.Namespace) -> int:
             )
 
         previous_target = node.latest_pose.copy()
+        infer_run_id = int(time.time() * 1000)
+        print(f"infer 会话 run_id={infer_run_id}")
         with torch.inference_mode():
             for t in range(args.max_timesteps):
                 node.trigger_scan_capture()
@@ -573,7 +602,7 @@ def run(args: argparse.Namespace) -> int:
                     if csv_handle is not None:
                         csv_handle.flush()
                 if target_publisher is not None:
-                    target_publisher.send_target(t + 1, target)
+                    target_publisher.send_target(t + 1, target, infer_run_id)
                 elif args.execute and not node.move_absolute(target):
                     return 1
                 previous_target = target
@@ -606,6 +635,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr_backbone", type=float, default=1e-5)
     parser.add_argument("--backbone", default="resnet18")
     parser.add_argument("--temporal_agg", action="store_true")
+    parser.add_argument("--num_tasks", type=int, default=0, help="任务条件化数量；<=0 时自动从权重检测")
+    parser.add_argument("--task_id", type=int, default=0, help="本次推理要执行的轮廓任务 id（0-based）")
 
     parser.add_argument("--io_backend", default="ros", choices=["ros", "zmq"])
     parser.add_argument("--pose_topic", default="/tool_pos")

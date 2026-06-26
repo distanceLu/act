@@ -62,6 +62,7 @@ def main(args):
     # fixed parameters
     lr_backbone = 1e-5
     backbone = 'resnet18'
+    num_tasks = args.get('num_tasks', task_config.get('num_tasks', 0))
     if policy_class == 'ACT':
         enc_layers = 4
         dec_layers = 7
@@ -78,7 +79,7 @@ def main(args):
                          'nheads': nheads,
                          'camera_names': camera_names,
                          'state_dim': state_dim,
-                         'action_type': action_type,
+                         'num_tasks': num_tasks,
                          }
         if action_type == 'discrete':
             policy_config.update({
@@ -108,7 +109,7 @@ def main(args):
         'camera_names': camera_names,
         'real_robot': not is_sim,
         'real_robot_eval': task_config.get('real_robot_eval', not is_sim),
-        'action_type': args.get('action_type', 'continuous'),
+        'num_tasks': num_tasks,
     }
 
     if is_eval:
@@ -363,9 +364,10 @@ def eval_bc(config, ckpt_name, save_episode=True):
 
 
 def forward_pass(data, policy):
-    image_data, qpos_data, action_data, is_pad = data
+    image_data, qpos_data, action_data, is_pad, task_id_data = data
     image_data, qpos_data, action_data, is_pad = image_data.cuda(), qpos_data.cuda(), action_data.cuda(), is_pad.cuda()
-    return policy(qpos_data, image_data, action_data, is_pad) # TODO remove None
+    task_id_data = task_id_data.cuda()
+    return policy(qpos_data, image_data, action_data, is_pad, task_id=task_id_data) # TODO remove None
 
 
 def train_bc(train_dataloader, val_dataloader, config):
@@ -476,6 +478,8 @@ if __name__ == '__main__':
     parser.add_argument('--lr', action='store', type=float, help='lr', required=True)
     parser.add_argument('--save_every', action='store', type=int, default=100,
                         help='Save periodic checkpoints every N epochs. Set <=0 to disable periodic checkpoints.')
+    parser.add_argument('--num_tasks', action='store', type=int, default=0,
+                        help='Number of distinct task ids for task-conditioned ACT; 0 disables conditioning')
 
     # for ACT
     parser.add_argument('--kl_weight', action='store', type=int, help='KL Weight', required=False)

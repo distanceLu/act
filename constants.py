@@ -18,12 +18,13 @@ TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {
         'dataset_dir': BRUSH_HDF5_DATA_DIR,
         'raw_dataset_dir': BRUSH_RAW_DATA_DIR,
-        'num_episodes': 22,
+        'num_episodes': 91,
         'episode_len': None,
         'state_dim': 6,
         'camera_names': ['pool', 'scan_2d', 'paper_aruco'],
         'action_offset': 0,
         'real_robot_eval': False,
+        'num_tasks': 16,
     },
     'draw_triangle_motionplanning': {
         'dataset_dir': DRAW_TRIANGLE_HDF5_DATA_DIR,

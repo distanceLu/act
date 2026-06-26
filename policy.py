@@ -27,19 +27,7 @@ class ACTPolicy(nn.Module):
             self.register_buffer('action_bin_centers', bin_centers)
         print(f'KL Weight {self.kl_weight}')
 
-    def discretize_normalized_actions(self, actions):
-        actions = actions.clamp(self.action_bin_min, self.action_bin_max)
-        scaled = (actions - self.action_bin_min) / (self.action_bin_max - self.action_bin_min)
-        return torch.round(scaled * (self.num_action_bins - 1)).long()
-
-    def decode_action_logits(self, action_logits, deterministic=True):
-        if deterministic:
-            action_bins = action_logits.argmax(dim=-1)
-        else:
-            action_bins = torch.distributions.Categorical(logits=action_logits).sample()
-        return self.action_bin_centers[action_bins]
-
-    def __call__(self, qpos, image, actions=None, is_pad=None):
+    def __call__(self, qpos, image, actions=None, is_pad=None, task_id=None):
         env_state = None
         normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                          std=[0.229, 0.224, 0.225])
@@ -48,7 +36,7 @@ class ACTPolicy(nn.Module):
             actions = actions[:, :self.model.num_queries]
             is_pad = is_pad[:, :self.model.num_queries]
 
-            a_hat, is_pad_hat, (mu, logvar) = self.model(qpos, image, env_state, actions, is_pad)
+            a_hat, is_pad_hat, (mu, logvar) = self.model(qpos, image, env_state, actions, is_pad, task_id=task_id)
             total_kld, dim_wise_kld, mean_kld = kl_divergence(mu, logvar)
             loss_dict = dict()
             valid_action = ~is_pad.unsqueeze(-1)
@@ -73,9 +61,7 @@ class ACTPolicy(nn.Module):
             loss_dict['loss'] = imitation_loss + loss_dict['kl'] * self.kl_weight
             return loss_dict
         else: # inference time
-            a_hat, _, (_, _) = self.model(qpos, image, env_state) # no action, sample from prior
-            if self.action_type == 'discrete':
-                a_hat = self.decode_action_logits(a_hat)
+            a_hat, _, (_, _) = self.model(qpos, image, env_state, task_id=task_id) # no action, sample from prior
             return a_hat
 
     def configure_optimizers(self):
