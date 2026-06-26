@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import torchvision.transforms as transforms
@@ -13,7 +14,30 @@ class ACTPolicy(nn.Module):
         self.model = model # CVAE decoder
         self.optimizer = optimizer
         self.kl_weight = args_override['kl_weight']
+        self.action_type = args_override.get('action_type', 'continuous')
+        self.num_action_bins = args_override.get('num_action_bins', 0)
+        self.action_bin_min = args_override.get('action_bin_min', -3.0)
+        self.action_bin_max = args_override.get('action_bin_max', 3.0)
+        if self.action_type == 'discrete':
+            if self.num_action_bins <= 1:
+                raise ValueError('num_action_bins must be > 1 for discrete ACT')
+            if self.action_bin_min >= self.action_bin_max:
+                raise ValueError('action_bin_min must be < action_bin_max')
+            bin_centers = torch.linspace(self.action_bin_min, self.action_bin_max, self.num_action_bins)
+            self.register_buffer('action_bin_centers', bin_centers)
         print(f'KL Weight {self.kl_weight}')
+
+    def discretize_normalized_actions(self, actions):
+        actions = actions.clamp(self.action_bin_min, self.action_bin_max)
+        scaled = (actions - self.action_bin_min) / (self.action_bin_max - self.action_bin_min)
+        return torch.round(scaled * (self.num_action_bins - 1)).long()
+
+    def decode_action_logits(self, action_logits, deterministic=True):
+        if deterministic:
+            action_bins = action_logits.argmax(dim=-1)
+        else:
+            action_bins = torch.distributions.Categorical(logits=action_logits).sample()
+        return self.action_bin_centers[action_bins]
 
     def __call__(self, qpos, image, actions=None, is_pad=None):
         env_state = None
@@ -27,14 +51,31 @@ class ACTPolicy(nn.Module):
             a_hat, is_pad_hat, (mu, logvar) = self.model(qpos, image, env_state, actions, is_pad)
             total_kld, dim_wise_kld, mean_kld = kl_divergence(mu, logvar)
             loss_dict = dict()
-            all_l1 = F.l1_loss(actions, a_hat, reduction='none')
-            l1 = (all_l1 * ~is_pad.unsqueeze(-1)).mean()
-            loss_dict['l1'] = l1
+            valid_action = ~is_pad.unsqueeze(-1)
+            if self.action_type == 'continuous':
+                all_l1 = F.l1_loss(actions, a_hat, reduction='none')
+                l1 = (all_l1 * valid_action).mean()
+                loss_dict['l1'] = l1
+                imitation_loss = l1
+            elif self.action_type == 'discrete':
+                action_bins = self.discretize_normalized_actions(actions)
+                ce = F.cross_entropy(
+                    a_hat.reshape(-1, self.num_action_bins),
+                    action_bins.reshape(-1),
+                    reduction='none',
+                ).view_as(actions)
+                ce = ce.masked_select(valid_action.expand_as(ce)).mean()
+                loss_dict['ce'] = ce
+                imitation_loss = ce
+            else:
+                raise ValueError(f'Unsupported action_type: {self.action_type}')
             loss_dict['kl'] = total_kld[0]
-            loss_dict['loss'] = loss_dict['l1'] + loss_dict['kl'] * self.kl_weight
+            loss_dict['loss'] = imitation_loss + loss_dict['kl'] * self.kl_weight
             return loss_dict
         else: # inference time
             a_hat, _, (_, _) = self.model(qpos, image, env_state) # no action, sample from prior
+            if self.action_type == 'discrete':
+                a_hat = self.decode_action_logits(a_hat)
             return a_hat
 
     def configure_optimizers(self):

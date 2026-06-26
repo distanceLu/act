@@ -6,15 +6,15 @@ One PPO step is a macro step: ACT samples a normalized action chunk with shape
 low-level ``env.step`` calls. PPO advantages are scalar per macro transition,
 but policy ratios are kept at the finest action granularity.
 Example:
-    CUDA_VISIBLE_DEVICES=1 python rl/ppo_draw_triangle.py \
+    CUDA_VISIBLE_DEVICES=0 python rl/ppo_draw_triangle.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle \
         --ckpt-name policy_best.ckpt \
-        --total-timesteps 10000 \
-        --num-steps 128 \
+        --total-timesteps 100000 \
+        --num-steps 512 \
         --num-minibatches 128 \
         --update-epochs 4 \
         --render-mode none \
-        --learning_rate 1e-7 \
+        --learning_rate 1e-7 
 """
 
 from __future__ import annotations

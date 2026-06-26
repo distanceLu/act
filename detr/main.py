@@ -66,6 +66,11 @@ def get_args_parser():
     parser.add_argument('--kl_weight', action='store', type=int, help='KL Weight', required=False)
     parser.add_argument('--chunk_size', action='store', type=int, help='chunk_size', required=False)
     parser.add_argument('--temporal_agg', action='store_true')
+    parser.add_argument('--action_type', action='store', type=str, default='continuous',
+                        choices=['continuous', 'discrete'])
+    parser.add_argument('--num_action_bins', action='store', type=int, default=0)
+    parser.add_argument('--action_bin_min', action='store', type=float, default=-3.0)
+    parser.add_argument('--action_bin_max', action='store', type=float, default=3.0)
 
     return parser
 

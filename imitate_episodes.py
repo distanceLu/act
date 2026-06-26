@@ -32,6 +32,12 @@ def main(args):
     batch_size_train = args['batch_size']
     batch_size_val = args['batch_size']
     num_epochs = args['num_epochs']
+    action_type = args.get('action_type', 'continuous')
+    if action_type == 'discrete':
+        if args['num_action_bins'] <= 1:
+            raise ValueError('--num_action_bins must be > 1 when --action_type discrete')
+        if args['action_bin_min'] >= args['action_bin_max']:
+            raise ValueError('--action_bin_min must be < --action_bin_max')
 
     # get task parameters
     is_sim = task_name[:4] == 'sim_'
@@ -72,7 +78,14 @@ def main(args):
                          'nheads': nheads,
                          'camera_names': camera_names,
                          'state_dim': state_dim,
+                         'action_type': action_type,
                          }
+        if action_type == 'discrete':
+            policy_config.update({
+                'num_action_bins': args['num_action_bins'],
+                'action_bin_min': args['action_bin_min'],
+                'action_bin_max': args['action_bin_max'],
+            })
     elif policy_class == 'CNNMLP':
         policy_config = {'lr': args['lr'], 'lr_backbone': lr_backbone, 'backbone' : backbone, 'num_queries': 1,
                          'camera_names': camera_names, 'state_dim': state_dim,}
@@ -95,6 +108,7 @@ def main(args):
         'camera_names': camera_names,
         'real_robot': not is_sim,
         'real_robot_eval': task_config.get('real_robot_eval', not is_sim),
+        'action_type': args.get('action_type', 'continuous'),
     }
 
     if is_eval:
@@ -128,6 +142,11 @@ def main(args):
         )
     if config['episode_len'] is None:
         config['episode_len'] = stats['max_episode_len']
+    stats['action_type'] = config['action_type']
+    if config['action_type'] == 'discrete':
+        stats['num_action_bins'] = args['num_action_bins']
+        stats['action_bin_min'] = args['action_bin_min']
+        stats['action_bin_max'] = args['action_bin_max']
 
     # save dataset stats
     if not os.path.isdir(ckpt_dir):
@@ -187,7 +206,10 @@ def eval_bc(config, ckpt_name, save_episode=True):
     max_timesteps = config['episode_len']
     task_name = config['task_name']
     temporal_agg = config['temporal_agg']
+    action_type = config.get('action_type', 'continuous')
     onscreen_cam = 'angle'
+    if action_type == 'discrete' and temporal_agg:
+        raise NotImplementedError('temporal_agg is not implemented for discrete ACT actions')
 
     # load policy and stats
     ckpt_path = os.path.join(ckpt_dir, ckpt_name)
@@ -461,5 +483,13 @@ if __name__ == '__main__':
     parser.add_argument('--hidden_dim', action='store', type=int, help='hidden_dim', required=False)
     parser.add_argument('--dim_feedforward', action='store', type=int, help='dim_feedforward', required=False)
     parser.add_argument('--temporal_agg', action='store_true')
+    parser.add_argument('--action_type', action='store', type=str, default='continuous',
+                        choices=['continuous', 'discrete'])
+    parser.add_argument('--num_action_bins', action='store', type=int, default=0,
+                        help='Number of bins per action dimension for discrete ACT.')
+    parser.add_argument('--action_bin_min', action='store', type=float, default=-3.0,
+                        help='Minimum normalized action value covered by discrete bins.')
+    parser.add_argument('--action_bin_max', action='store', type=float, default=3.0,
+                        help='Maximum normalized action value covered by discrete bins.')
     
     main(vars(parser.parse_args()))
