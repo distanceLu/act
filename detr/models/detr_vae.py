@@ -33,7 +33,7 @@ def get_sinusoid_encoding_table(n_position, d_hid):
 
 class DETRVAE(nn.Module):
     """ This is the DETR module that performs object detection """
-    def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names):
+    def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names, num_tasks=0):
         """ Initializes the model.
         Parameters:
             backbones: torch module of the backbone to be used. See backbone.py
@@ -41,6 +41,7 @@ class DETRVAE(nn.Module):
             state_dim: robot state dimension of the environment
             num_queries: number of object queries, ie detection slot. This is the maximal number of objects
                          DETR can detect in a single image. For COCO, we recommend 100 queries.
+            num_tasks: number of distinct task ids for task-conditioned policies. 0 disables conditioning.
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
         """
         super().__init__()
@@ -48,7 +49,9 @@ class DETRVAE(nn.Module):
         self.camera_names = camera_names
         self.transformer = transformer
         self.encoder = encoder
+        self.num_tasks = num_tasks
         hidden_dim = transformer.d_model
+        self.task_embed = nn.Embedding(num_tasks, hidden_dim) if num_tasks > 0 else None
         self.action_head = nn.Linear(hidden_dim, state_dim)
         self.is_pad_head = nn.Linear(hidden_dim, 1)
         self.query_embed = nn.Embedding(num_queries, hidden_dim)
@@ -69,21 +72,35 @@ class DETRVAE(nn.Module):
         self.encoder_action_proj = nn.Linear(state_dim, hidden_dim) # project action to embedding
         self.encoder_joint_proj = nn.Linear(state_dim, hidden_dim)  # project qpos to embedding
         self.latent_proj = nn.Linear(hidden_dim, self.latent_dim*2) # project hidden state to latent std, var
-        self.register_buffer('pos_table', get_sinusoid_encoding_table(1+1+num_queries, hidden_dim)) # [CLS], qpos, a_seq
+        # CVAE encoder sequence: [CLS], (task), qpos, a_seq. Task token only added when conditioning is on.
+        encoder_extra_tokens = 1 + 1 + num_queries + (1 if num_tasks > 0 else 0)
+        self.register_buffer('pos_table', get_sinusoid_encoding_table(encoder_extra_tokens, hidden_dim))
 
         # decoder extra parameters
         self.latent_out_proj = nn.Linear(self.latent_dim, hidden_dim) # project latent sample to embedding
-        self.additional_pos_embed = nn.Embedding(2, hidden_dim) # learned position embedding for proprio and latent
+        # learned position embedding for proprio, latent, and (optionally) task token
+        decoder_extra_tokens = 2 + (1 if num_tasks > 0 else 0)
+        self.additional_pos_embed = nn.Embedding(decoder_extra_tokens, hidden_dim)
 
-    def forward(self, qpos, image, env_state, actions=None, is_pad=None):
+    def forward(self, qpos, image, env_state, actions=None, is_pad=None, task_id=None):
         """
         qpos: batch, qpos_dim
         image: batch, num_cam, channel, height, width
         env_state: None
         actions: batch, seq, action_dim
+        task_id: batch (long) task indices, or None when task conditioning is disabled
         """
         is_training = actions is not None # train or val
         bs, _ = qpos.shape
+
+        # task conditioning embedding: (bs, 1, hidden_dim) or None
+        task_token = None
+        if self.task_embed is not None:
+            if task_id is None:
+                task_id = torch.zeros(bs, dtype=torch.long, device=qpos.device)
+            task_id = task_id.to(qpos.device).long().view(bs)
+            task_token = self.task_embed(task_id).unsqueeze(1)  # (bs, 1, hidden_dim)
+
         ### Obtain latent z from action sequence
         if is_training:
             # project action sequence to embedding dim, and concat with a CLS token
@@ -92,14 +109,20 @@ class DETRVAE(nn.Module):
             qpos_embed = torch.unsqueeze(qpos_embed, axis=1)  # (bs, 1, hidden_dim)
             cls_embed = self.cls_embed.weight # (1, hidden_dim)
             cls_embed = torch.unsqueeze(cls_embed, axis=0).repeat(bs, 1, 1) # (bs, 1, hidden_dim)
-            encoder_input = torch.cat([cls_embed, qpos_embed, action_embed], axis=1) # (bs, seq+1, hidden_dim)
-            encoder_input = encoder_input.permute(1, 0, 2) # (seq+1, bs, hidden_dim)
-            # do not mask cls token
-            cls_joint_is_pad = torch.full((bs, 2), False).to(qpos.device) # False: not a padding
-            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+1)
+            if task_token is not None:
+                # CLS, task, qpos, a_seq
+                encoder_input = torch.cat([cls_embed, task_token, qpos_embed, action_embed], axis=1)
+                num_extra = 3  # cls + task + qpos are never padded
+            else:
+                encoder_input = torch.cat([cls_embed, qpos_embed, action_embed], axis=1) # (bs, seq+1, hidden_dim)
+                num_extra = 2  # cls + qpos
+            encoder_input = encoder_input.permute(1, 0, 2) # (seq+extra, bs, hidden_dim)
+            # do not mask cls/task/qpos tokens
+            cls_joint_is_pad = torch.full((bs, num_extra), False).to(qpos.device) # False: not a padding
+            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+extra)
             # obtain position embedding
             pos_embed = self.pos_table.clone().detach()
-            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+1, 1, hidden_dim)
+            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+extra, 1, hidden_dim)
             # query model
             encoder_output = self.encoder(encoder_input, pos=pos_embed, src_key_padding_mask=is_pad)
             encoder_output = encoder_output[0] # take cls output only
@@ -128,7 +151,8 @@ class DETRVAE(nn.Module):
             # fold camera dimension into width dimension
             src = torch.cat(all_cam_features, axis=3)
             pos = torch.cat(all_cam_pos, axis=3)
-            hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input, self.additional_pos_embed.weight)[0]
+            decoder_task_token = task_token.squeeze(1) if task_token is not None else None
+            hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input, self.additional_pos_embed.weight, task_input=decoder_task_token)[0]
         else:
             qpos = self.input_proj_robot_state(qpos)
             env_state = self.input_proj_env_state(env_state)
@@ -247,6 +271,7 @@ def build(args):
         state_dim=state_dim,
         num_queries=args.num_queries,
         camera_names=args.camera_names,
+        num_tasks=getattr(args, 'num_tasks', 0),
     )
 
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)

@@ -46,6 +46,18 @@ def parse_args():
     parser.add_argument("--out_dir", default=BRUSH_HDF5_DATA_DIR, help="Output ACT HDF5 dataset dir")
     parser.add_argument("--max_sessions", type=int, default=None, help="Convert only the first N sessions")
     parser.add_argument(
+        "--task_map",
+        default=None,
+        help="JSON file mapping session name (e.g. '2026-06-25/15-50-43' or just '15-50-43') to integer task_id. "
+        "Sessions not listed fall back to --default_task_id.",
+    )
+    parser.add_argument(
+        "--default_task_id",
+        type=int,
+        default=0,
+        help="task_id assigned to sessions absent from --task_map (default 0)",
+    )
+    parser.add_argument(
         "--start_episode",
         type=int,
         default=0,
@@ -59,6 +71,44 @@ def parse_args():
 
 def parse_timestamp_from_path(path):
     return float(path.stem)
+
+
+def load_task_map(task_map_path):
+    if task_map_path is None:
+        return {}
+    with open(task_map_path) as f:
+        raw = json.load(f)
+    flat: dict[str, int] = {}
+    for key, value in raw.items():
+        if str(key).startswith("_"):
+            continue
+        if isinstance(value, dict):
+            # nested: { "2026-06-23": { "14-56-26": 0, ... } }
+            for session_name, task_id in value.items():
+                flat[f"{key}/{session_name}"] = int(task_id)
+                flat[str(session_name)] = int(task_id)
+        else:
+            flat[str(key)] = int(value)
+    return flat
+
+
+def resolve_task_id(task_map, session, default_task_id, session_dir=None):
+    if session in task_map:
+        return task_map[session]
+    bare = session.split("/")[-1]
+    if bare in task_map:
+        return task_map[bare]
+    # fall back to task_id recorded in session_meta.json at collection time
+    if session_dir is not None:
+        meta_path = Path(session_dir) / "session_meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text())
+                if "task_id" in meta:
+                    return int(meta["task_id"])
+            except (ValueError, OSError):
+                pass
+    return default_task_id
 
 
 def list_timestamped_images(directory):
@@ -136,7 +186,7 @@ def max_or_zero(values):
 
 def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_timestamps, scan_paths,
                        pose_timestamps, poses, timestamp_scale, compression,
-                       paper_timestamps=None, paper_paths=None):
+                       paper_timestamps=None, paper_paths=None, task_id=0):
     pose_indices = nearest_indices(pose_timestamps, pool_timestamps)
     scan_indices = nearest_indices(scan_timestamps, pool_timestamps)
     paper_indices = None
@@ -159,6 +209,7 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
     with h5py.File(out_path, "w", rdcc_nbytes=1024 ** 2 * 2) as root:
         root.attrs["sim"] = False
         root.attrs["state_dim"] = 6
+        root.attrs["task_id"] = int(task_id)
         root.attrs["source_session"] = session
         root.attrs["raw_qpos_semantics"] = "tcp_pose_xyz_rxryrz"
         root.attrs["action_semantics"] = "next_tcp_pose"
@@ -233,7 +284,7 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
     return result
 
 
-def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compression, overwrite):
+def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compression, overwrite, task_id=0):
     session = f"{session_dir.parent.name}/{session_dir.name}"
     out_path = out_dir / f"episode_{episode_idx}.hdf5"
     if out_path.exists() and not overwrite:
@@ -266,11 +317,13 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         compression,
         paper_timestamps=paper_timestamps,
         paper_paths=paper_paths,
+        task_id=task_id,
     )
     quality.update({
         "episode_id": episode_idx,
         "session": session,
         "status": "success",
+        "task_id": int(task_id),
         "pool_jpg": len(pool_paths),
         "scan_2d_jpg": len(scan_paths),
         "paper_aruco_jpg": len(paper_paths) if paper_paths is not None else 0,
@@ -304,6 +357,7 @@ def load_quality_report_rows(out_dir):
 def coerce_quality_row(row):
     numeric_fields = {
         "episode_id",
+        "task_id",
         "T",
         "pool_jpg",
         "scan_2d_jpg",
@@ -347,12 +401,14 @@ def load_existing_episode_quality(episode_idx, session_dir, out_dir, cached_rows
 
     with h5py.File(out_path, "r") as f:
         episode_len = int(f["/observations/qpos"].shape[0])
+        existing_task_id = int(f.attrs["task_id"]) if "task_id" in f.attrs else 0
 
     session = f"{session_dir.parent.name}/{session_dir.name}"
     return {
         "episode_id": episode_idx,
         "session": session,
         "status": "success",
+        "task_id": existing_task_id,
         "T": episode_len,
         "hdf5_path": str(out_path),
     }
@@ -363,6 +419,8 @@ def main():
     raw_dir = Path(args.raw_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    task_map = load_task_map(args.task_map)
 
     session_dirs = sorted(path for path in raw_dir.iterdir() if path.is_dir())
     if args.max_sessions is not None:
@@ -399,6 +457,8 @@ def main():
             continue
 
         print(f"Converting episode_{episode_idx}: {session_dir}")
+        session_name = f"{session_dir.parent.name}/{session_dir.name}"
+        task_id = resolve_task_id(task_map, session_name, args.default_task_id, session_dir=session_dir)
         quality_rows.append(convert_session(
             episode_idx,
             session_dir,
@@ -406,14 +466,16 @@ def main():
             args.timestamp_scale,
             args.compression,
             args.overwrite,
+            task_id=task_id,
         ))
         converted_count += 1
 
-    manifest_fields = ["episode_id", "session", "status", "hdf5_path", "T"]
+    manifest_fields = ["episode_id", "session", "status", "task_id", "hdf5_path", "T"]
     quality_fields = [
         "episode_id",
         "session",
         "status",
+        "task_id",
         "T",
         "pool_jpg",
         "scan_2d_jpg",
@@ -445,6 +507,7 @@ def main():
         camera_names.append("paper_aruco")
         image_shapes["paper_aruco"] = [256, 320, 3]
 
+    task_ids = sorted({int(row["task_id"]) for row in quality_rows if row.get("task_id") not in (None, "")})
     metadata = {
         "raw_dir": str(raw_dir),
         "out_dir": str(out_dir),
@@ -452,6 +515,8 @@ def main():
         "camera_names": camera_names,
         "state_dim": 6,
         "image_shapes": image_shapes,
+        "task_ids": task_ids,
+        "num_tasks": (max(task_ids) + 1) if task_ids else 0,
         "action_alignment": "action[t] = qpos[min(t + 1, T - 1)]",
         "timestamp_scale": args.timestamp_scale,
         "sessions": quality_rows,

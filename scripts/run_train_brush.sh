@@ -28,5 +28,6 @@ CUDA_VISIBLE_DEVICES=0 python3 imitate_episodes.py \
   --dim_feedforward 3200 \
   --num_epochs 2000 \
   --save_every 500 \
+  --num_tasks 16 \
   --lr 1e-5 \
   --seed 0

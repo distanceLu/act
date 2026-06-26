@@ -32,6 +32,8 @@ def get_args_parser():
                         help="A list of camera names")
     parser.add_argument('--state_dim', default=14, type=int,
                         help="Robot state and action dimension")
+    parser.add_argument('--num_tasks', default=0, type=int,
+                        help="Number of distinct task ids for task-conditioned policies; 0 disables conditioning")
 
     # * Transformer
     parser.add_argument('--enc_layers', default=4, type=int, # will be overridden
