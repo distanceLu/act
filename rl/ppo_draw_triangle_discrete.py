@@ -7,14 +7,13 @@ low-level ``env.step`` calls. Discrete ACT keeps policy ratios at the finest
 ``(chunk, action_dim)`` granularity.
 
 Example:
-    CUDA_VISIBLE_DEVICES=5 python rl/ppo_draw_triangle_discrete.py \
+    CUDA_VISIBLE_DEVICES=1 python rl/ppo_draw_triangle_discrete.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
-        --ckpt-name policy_epoch_1000_seed_0.ckpt \
+        --ckpt-name policy_best.ckpt \
         --total-timesteps 100000 \
         --num-steps 512 \
         --num-minibatches 128 \
         --update-epochs 4 \
-        --render-mode none \
         --learning-rate 1e-7
 """
 
@@ -55,6 +54,11 @@ from actor_critic_discrete import (  # noqa: E402
     postprocess_action,
     preprocess_qpos,
     to_numpy,
+)
+from dense_draw_triangle_reward import (  # noqa: E402
+    DenseDrawTriangleRewardConfig,
+    DenseDrawTriangleRewardWrapper,
+    parse_qpos,
 )
 
 
@@ -100,6 +104,30 @@ class Args:
     """override minimum normalized action bin center"""
     action_bin_max: float | None = None
     """override maximum normalized action bin center"""
+
+    # Dense visual reward arguments
+    use_dense_visual_reward: bool = True
+    """replace ManiSkill sparse reward with image-mask dense reward"""
+    visual_reward_camera: str = "base_camera"
+    """camera used when --no-use-render-reward is selected"""
+    use_render_reward: bool = True
+    """use env.render() images for dense reward instead of obs sensor images"""
+    target_capture_qpos: str = "0.0,-0.8,0.0,-2.2,0.0,1.6,0.8"
+    """comma-separated qpos used to move robot away while capturing target mask"""
+    canvas_min: int = 180
+    """minimum RGB channel value for detecting white paper pixels"""
+    canvas_dilate_px: int = 0
+    """optional dilation radius for paper mask"""
+    black_thresh: int = 80
+    """maximum RGB channel value for detecting black target pixels"""
+    red_min: int = 120
+    """minimum red channel value for detecting red paint pixels"""
+    red_margin: int = 40
+    """required red-channel margin over max(green, blue) for paint pixels"""
+    target_tolerance_px: int = 3
+    """pixel radius around target mask that does not count as overflow"""
+    overflow_coef: float = 0.3
+    """coefficient for overflow penalty in dense visual score"""
 
     # PPO arguments. Timesteps are macro steps, not raw ManiSkill env steps.
     total_timesteps: int = 100000
@@ -229,6 +257,33 @@ def make_draw_triangle_env_args(args: Args) -> Any:
     return env_args
 
 
+def maybe_wrap_dense_visual_reward(env: gym.Env, args: Args) -> gym.Env:
+    if not args.use_dense_visual_reward:
+        return env
+    return DenseDrawTriangleRewardWrapper(
+        env,
+        DenseDrawTriangleRewardConfig(
+            camera_name=args.visual_reward_camera,
+            use_render_reward=args.use_render_reward,
+            target_capture_qpos=parse_qpos(args.target_capture_qpos),
+            canvas_min=args.canvas_min,
+            canvas_dilate_px=args.canvas_dilate_px,
+            black_thresh=args.black_thresh,
+            red_min=args.red_min,
+            red_margin=args.red_margin,
+            target_tolerance_px=args.target_tolerance_px,
+            overflow_coef=args.overflow_coef,
+        ),
+    )
+
+
+def visual_reward_metrics(env: gym.Env) -> dict[str, float] | None:
+    metrics = getattr(env, "last_metrics", None)
+    if not metrics:
+        return None
+    return metrics
+
+
 def main(args: Args) -> None:
     if args.num_envs != 1:
         raise ValueError("ppo_draw_triangle_discrete.py supports only --num-envs 1")
@@ -288,7 +343,10 @@ def main(args: Args) -> None:
         raise ValueError(f"--replan-interval ({args.replan_interval}) must be <= checkpoint chunk_size ({chunk_size})")
     agent.eval()
 
+    if args.use_dense_visual_reward and args.use_render_reward and args.render_mode == "none":
+        args.render_mode = "rgb_array"
     env = make_env(make_draw_triangle_env_args(args))
+    env = maybe_wrap_dense_visual_reward(env, args)
     if args.seed is not None:
         env.action_space.seed(args.seed)
     print("Action space:", env.action_space)
@@ -362,6 +420,13 @@ def main(args: Args) -> None:
             )
             rewards[step] = reward
             next_done = torch.tensor(float(done), device=device)
+            metrics = visual_reward_metrics(env)
+            if metrics is not None:
+                writer.add_scalar("charts/visual_reward", metrics["reward"], global_step)
+                writer.add_scalar("charts/coverage", metrics["coverage"], global_step)
+                writer.add_scalar("charts/overflow", metrics["overflow"], global_step)
+                writer.add_scalar("charts/overflow_paint_ratio", metrics["overflow_paint_ratio"], global_step)
+                writer.add_scalar("charts/visual_score", metrics["score"], global_step)
 
             episode_return += reward
             episode_macro_len += 1

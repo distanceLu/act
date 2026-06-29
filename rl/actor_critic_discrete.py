@@ -4,9 +4,11 @@ Minimal discrete ACT rollout on ManiSkill DrawTriangle-v1.
 Example:
     CUDA_VISIBLE_DEVICES=1 python rl/actor_critic_discrete.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
-        --ckpt-name policy_epoch_1000_seed_0.ckpt \
-        --num-episodes 30 \
-        --save-video
+        --ckpt-name policy_best.ckpt \
+        --num-episodes 10 \
+        --save-video \
+        --use-dense-visual-reward \
+        --visual-debug-video
 """
 
 from __future__ import annotations
@@ -46,6 +48,11 @@ from actor_critic import (  # noqa: E402
     save_mp4,
     strip_policy_prefix,
     to_numpy,
+)
+from dense_draw_triangle_reward import (  # noqa: E402
+    DenseDrawTriangleRewardConfig,
+    DenseDrawTriangleRewardWrapper,
+    parse_qpos,
 )
 from detr.models import build_ACT_model  # noqa: E402
 
@@ -314,7 +321,18 @@ def run_episode(
             if args.render_mode == "human":
                 env.render()
             if args.save_video:
-                video_frames.append(get_render_frame(env))
+                if args.visual_debug_video and hasattr(env, "get_debug_frame"):
+                    video_frames.append(env.get_debug_frame(obs))
+                else:
+                    video_frames.append(get_render_frame(env))
+
+            if "visual_reward" in info:
+                metrics = info["visual_reward"]
+                print(
+                    f"[episode {episode_id} step {t}] dense_reward={metrics['reward']:.4f} "
+                    f"coverage={metrics['coverage']:.4f} overflow={metrics['overflow']:.4f} "
+                    f"score={metrics['score']:.4f} original_reward={metrics['original_reward']:.4f}"
+                )
 
             done = bool(np.asarray(to_numpy(terminated) | to_numpy(truncated)).reshape(-1)[0])
             if done:
@@ -345,7 +363,29 @@ def main(args: argparse.Namespace):
     if args.replan_interval > chunk_size:
         raise ValueError(f"--replan-interval ({args.replan_interval}) must be <= checkpoint chunk_size ({chunk_size})")
 
+    if args.use_dense_visual_reward and args.use_render_reward and args.render_mode == "none":
+        args.render_mode = "rgb_array"
     env = make_env(args)
+    if args.use_dense_visual_reward:
+        env = DenseDrawTriangleRewardWrapper(
+            env,
+            DenseDrawTriangleRewardConfig(
+                camera_name=args.visual_reward_camera,
+                use_render_reward=args.use_render_reward,
+                target_capture_qpos=parse_qpos(args.target_capture_qpos),
+                canvas_min=args.canvas_min,
+                canvas_dilate_px=args.canvas_dilate_px,
+                black_thresh=args.black_thresh,
+                red_min=args.red_min,
+                red_margin=args.red_margin,
+                target_tolerance_px=args.target_tolerance_px,
+                overflow_coef=args.overflow_coef,
+                debug_video=args.visual_debug_video,
+                debug_video_width=args.visual_debug_width,
+                debug_video_height=args.visual_debug_height,
+                debug_font_size=args.visual_debug_font_size,
+            ),
+        )
     print("Action space:", env.action_space)
     print("Control mode:", env.unwrapped.control_mode)
 
@@ -381,6 +421,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save-video", action="store_true")
     parser.add_argument("--video-dir", default=None)
     parser.add_argument("--video-fps", type=int, default=20)
+    parser.add_argument("--use-dense-visual-reward", action="store_true")
+    parser.add_argument("--visual-reward-camera", default="base_camera")
+    parser.add_argument("--use-render-reward", dest="use_render_reward", action="store_true", default=True)
+    parser.add_argument("--no-use-render-reward", dest="use_render_reward", action="store_false")
+    parser.add_argument("--target-capture-qpos", default="0.0,-0.8,0.0,-2.2,0.0,1.6,0.8")
+    parser.add_argument("--canvas-min", type=int, default=180)
+    parser.add_argument("--canvas-dilate-px", type=int, default=0)
+    parser.add_argument("--black-thresh", type=int, default=80)
+    parser.add_argument("--red-min", type=int, default=120)
+    parser.add_argument("--red-margin", type=int, default=40)
+    parser.add_argument("--target-tolerance-px", type=int, default=3)
+    parser.add_argument("--overflow-coef", type=float, default=0.3)
+    parser.add_argument("--visual-debug-video", action="store_true")
+    parser.add_argument("--visual-debug-width", type=int, default=1280)
+    parser.add_argument("--visual-debug-height", type=int, default=960)
+    parser.add_argument("--visual-debug-font-size", type=int, default=32)
     parser.add_argument("--sim-backend", default="auto", choices=["auto", "cpu", "gpu"])
     parser.add_argument("--render-backend", default="gpu", choices=["gpu", "cpu", "none"])
     return parser
