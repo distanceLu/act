@@ -7,14 +7,14 @@ low-level ``env.step`` calls. Discrete ACT keeps policy ratios at the finest
 ``(chunk, action_dim)`` granularity.
 
 Example:
-    CUDA_VISIBLE_DEVICES=1 python rl/ppo_draw_triangle_discrete.py \
+    CUDA_VISIBLE_DEVICES=4 python rl/ppo_draw_triangle_discrete.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --total-timesteps 100000 \
         --num-steps 512 \
         --num-minibatches 128 \
         --update-epochs 4 \
-        --learning-rate 1e-7
+        --learning-rate 1e-6
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import os
 import random
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ for path in (REPO_ROOT, RL_DIR):
 from actor_critic_discrete import (  # noqa: E402
     ACTDiscreteActorCriticPolicy,
     action_to_env_action,
+    get_render_frame,
     get_image_tensor,
     get_joint_qpos,
     info_success,
@@ -53,6 +55,7 @@ from actor_critic_discrete import (  # noqa: E402
     parse_camera_names,
     postprocess_action,
     preprocess_qpos,
+    save_mp4,
     to_numpy,
 )
 from dense_draw_triangle_reward import (  # noqa: E402
@@ -168,6 +171,16 @@ class Args:
     """whether to save model into the run folder at the end"""
     output_dir: str | None = None
     """directory for tensorboard logs and PPO actor-critic checkpoints"""
+    train_video: bool = True
+    """record randomly selected training episodes for inspection"""
+    train_video_interval_episodes: int = 100
+    """record every N episodes, starting from the first episode"""
+    train_video_dir: str | None = None
+    """directory for training videos; defaults to output_dir/train_videos/run_name"""
+    train_video_fps: int = 20
+    """FPS for saved training videos"""
+    success_rate_window_size: int = 100
+    """episode window size for charts/window_success_rate"""
 
     # Filled at runtime
     batch_size: int = 0
@@ -219,6 +232,7 @@ def macro_step(
     stats: dict[str, Any],
     internal_step_count: int,
     max_episode_steps: int,
+    video_frames: list[np.ndarray] | None = None,
 ) -> tuple[dict[str, Any], float, bool, bool, bool, int]:
     total_reward = 0.0
     success = False
@@ -230,6 +244,11 @@ def macro_step(
         act_action = postprocess_action(action_norm, stats)
         env_action = action_to_env_action(act_action, env)
         next_obs, reward, terminated, truncated, info = env.step(env_action)
+        if video_frames is not None:
+            if hasattr(env, "get_debug_frame"):
+                video_frames.append(env.get_debug_frame(next_obs))
+            else:
+                video_frames.append(get_render_frame(env))
 
         total_reward += scalar(reward)
         internal_step_count += 1
@@ -291,6 +310,10 @@ def main(args: Args) -> None:
         raise ValueError("--num-steps must be positive")
     if args.num_minibatches <= 0:
         raise ValueError("--num-minibatches must be positive")
+    if args.train_video_interval_episodes <= 0:
+        raise ValueError("--train-video-interval-episodes must be positive")
+    if args.success_rate_window_size <= 0:
+        raise ValueError("--success-rate-window-size must be positive")
 
     args.batch_size = int(args.num_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
@@ -345,6 +368,8 @@ def main(args: Args) -> None:
 
     if args.use_dense_visual_reward and args.use_render_reward and args.render_mode == "none":
         args.render_mode = "rgb_array"
+    if args.train_video and args.render_mode == "none":
+        args.render_mode = "rgb_array"
     env = make_env(make_draw_triangle_env_args(args))
     env = maybe_wrap_dense_visual_reward(env, args)
     if args.seed is not None:
@@ -377,6 +402,20 @@ def main(args: Args) -> None:
     episode_internal_len = 0
     episode_success = False
     success_count = 0
+    success_window: deque[int] = deque(maxlen=args.success_rate_window_size)
+    optimizer_step = 0
+    latest_episodic_return: float | None = None
+    latest_success: float | None = None
+    latest_success_rate: float | None = None
+    latest_window_success_rate: float | None = None
+    latest_episodic_macro_length: int | None = None
+    latest_episodic_internal_length: int | None = None
+    train_video_dir = Path(args.train_video_dir) if args.train_video_dir else output_dir / "train_videos" / run_name
+
+    def should_record_episode(current_episode_id: int) -> bool:
+        return args.train_video and current_episode_id % args.train_video_interval_episodes == 0
+
+    episode_video_frames: list[np.ndarray] | None = [] if should_record_episode(episode_id) else None
 
     pg_loss = torch.tensor(0.0, device=device)
     v_loss = torch.tensor(0.0, device=device)
@@ -417,6 +456,7 @@ def main(args: Args) -> None:
                 stats,
                 episode_internal_len,
                 args.max_episode_steps,
+                video_frames=episode_video_frames,
             )
             rewards[step] = reward
             next_done = torch.tensor(float(done), device=device)
@@ -434,26 +474,43 @@ def main(args: Args) -> None:
 
             if done:
                 success_count += int(episode_success)
+                success_window.append(int(episode_success))
                 total_episodes = episode_id + 1
                 success_rate = success_count / total_episodes
+                window_success_rate = sum(success_window) / len(success_window)
+                latest_episodic_return = episode_return
+                latest_success = float(episode_success)
+                latest_success_rate = success_rate
+                latest_window_success_rate = window_success_rate
+                latest_episodic_macro_length = episode_macro_len
+                latest_episodic_internal_length = episode_internal_len
                 print(
                     f"global_step={global_step}, episode={episode_id}, "
                     f"return={episode_return:.3f}, macro_len={episode_macro_len}, "
                     f"internal_len={episode_internal_len}, terminal={terminal}, "
                     f"success={episode_success}, success_rate={success_rate:.3f} "
-                    f"({success_count}/{total_episodes})"
+                    f"({success_count}/{total_episodes}), "
+                    f"window_success_rate={window_success_rate:.3f} "
+                    f"({sum(success_window)}/{len(success_window)})"
                 )
                 writer.add_scalar("charts/episodic_return", episode_return, global_step)
                 writer.add_scalar("charts/episodic_macro_length", episode_macro_len, global_step)
                 writer.add_scalar("charts/episodic_internal_length", episode_internal_len, global_step)
                 writer.add_scalar("charts/success", float(episode_success), global_step)
                 writer.add_scalar("charts/success_rate", success_rate, global_step)
+                writer.add_scalar("charts/window_success_rate", window_success_rate, global_step)
+
+                if episode_video_frames is not None:
+                    video_path = train_video_dir / f"episode_{episode_id:06d}_step_{global_step}.mp4"
+                    save_mp4(episode_video_frames, video_path, args.train_video_fps)
+                    writer.add_text("charts/train_video", str(video_path), global_step)
 
                 episode_id += 1
                 episode_return = 0.0
                 episode_macro_len = 0
                 episode_internal_len = 0
                 episode_success = False
+                episode_video_frames = [] if should_record_episode(episode_id) else None
                 seed = None if args.seed is None else args.seed + episode_id
                 obs_raw, _ = env.reset(seed=seed, options=dict(reconfigure=True))
             else:
@@ -509,7 +566,8 @@ def main(args: Args) -> None:
                 with torch.no_grad():
                     old_approx_kl = (-logratio).mean()
                     approx_kl = ((ratio - 1) - logratio).mean()
-                    clipfracs.append(((ratio - 1.0).abs() > args.clip_coef).float().mean().item())
+                    clipfrac = ((ratio - 1.0).abs() > args.clip_coef).float().mean().item()
+                    clipfracs.append(clipfrac)
 
                 mb_advantages = b_advantages[mb_inds]
                 if args.norm_adv:
@@ -543,6 +601,21 @@ def main(args: Args) -> None:
                 loss.backward()
                 nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
                 optimizer.step()
+                optimizer_step += 1
+                print(f"optimizer_step={optimizer_step}, pg_loss={pg_loss.item():.6f}, v_loss={v_loss.item():.6f}, entropy_loss={entropy_loss.item():.6f}, approx_kl={approx_kl.item():.6f}")
+                writer.add_scalar("optimizer_step/losses/value_loss", v_loss.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/policy_loss", pg_loss.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/entropy", entropy_loss.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/old_approx_kl", old_approx_kl.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/approx_kl", approx_kl.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/clipfrac", clipfrac, optimizer_step)
+                if latest_episodic_return is not None:
+                    writer.add_scalar("optimizer_step/episodic_return", latest_episodic_return, optimizer_step)
+                    writer.add_scalar("optimizer_step/success", latest_success, optimizer_step)
+                    writer.add_scalar("optimizer_step/success_rate", latest_success_rate, optimizer_step)
+                    writer.add_scalar("optimizer_step/window_success_rate", latest_window_success_rate, optimizer_step)
+                    writer.add_scalar("optimizer_step/episodic_macro_length", latest_episodic_macro_length, optimizer_step)
+                    writer.add_scalar("optimizer_step/episodic_internal_length", latest_episodic_internal_length, optimizer_step)
 
             if args.target_kl is not None and approx_kl > args.target_kl:
                 break
