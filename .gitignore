@@ -140,6 +140,9 @@ dmypy.json
 .pyre/
 test/
 ckpt/
+*.ckpt
+*.pth
+scripts/models/
 
 #data
 episodes/
