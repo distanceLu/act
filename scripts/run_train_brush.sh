@@ -16,18 +16,20 @@ mkdir -p "${CKPT_DIR}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/brush_train_defaults.sh"
 
 CUDA_VISIBLE_DEVICES=0 python3 imitate_episodes.py \
   --task_name brush_tool_pose_2026_06_15 \
   --ckpt_dir "${CKPT_DIR}" \
   --policy_class ACT \
-  --kl_weight 10 \
-  --chunk_size 30 \
-  --hidden_dim 512 \
-  --batch_size 16 \
-  --dim_feedforward 3200 \
-  --num_epochs 2000 \
-  --save_every 500 \
-  --num_tasks 16 \
-  --lr 1e-5 \
+  --kl_weight "${BRUSH_KL_WEIGHT}" \
+  --chunk_size "${BRUSH_CHUNK_SIZE}" \
+  --hidden_dim "${BRUSH_HIDDEN_DIM}" \
+  --batch_size "${BRUSH_BATCH_SIZE}" \
+  --dim_feedforward "${BRUSH_DIM_FEEDFORWARD}" \
+  --num_epochs "${BRUSH_NUM_EPOCHS}" \
+  --save_every "${BRUSH_SAVE_EVERY}" \
+  --num_tasks "${BRUSH_NUM_TASKS}" \
+  --lr "${BRUSH_LR}" \
   --seed 0

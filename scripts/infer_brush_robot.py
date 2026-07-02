@@ -449,6 +449,14 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
     policy.to(device)
     policy.eval()
 
+    if args.policy_class == "ACT" and hasattr(policy, "diagnose_task_conditioning"):
+        diag_task_ids = sorted({0, 1, args.task_id})
+        policy.diagnose_task_conditioning(
+            device=device,
+            task_ids=diag_task_ids,
+            image_size=(args.image_height, args.image_width),
+        )
+
     with stats_path.open("rb") as handle:
         stats = pickle.load(handle)
     return policy, {"stats": stats, "camera_names": camera_names, "state_dim": state_dim, "policy_config": policy_config}

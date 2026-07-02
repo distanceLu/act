@@ -40,6 +40,15 @@ class ACTPolicy(nn.Module):
     def configure_optimizers(self):
         return self.optimizer
 
+    def diagnose_task_conditioning(self, device=None, task_ids=(0, 1), **kwargs):
+        if not hasattr(self.model, "diagnose_task_conditioning"):
+            print("=== Task conditioning diagnostics ===")
+            print("当前 model 不支持 task 诊断（非 DETRVAE）")
+            return {"enabled": False, "task_token_is_none": True}
+        return self.model.diagnose_task_conditioning(
+            device=device, task_ids=task_ids, **kwargs
+        )
+
 
 class CNNMLPPolicy(nn.Module):
     def __init__(self, args_override):
