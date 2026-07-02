@@ -164,6 +164,129 @@ class DETRVAE(nn.Module):
         is_pad_hat = self.is_pad_head(hs)
         return a_hat, is_pad_hat, [mu, logvar]
 
+    @torch.no_grad()
+    def diagnose_task_conditioning(
+        self,
+        device=None,
+        task_ids=(0, 1),
+        qpos=None,
+        image=None,
+        image_size=(256, 320),
+    ):
+        """加载 checkpoint 后调用：打印 task_embed / task_token 是否存在、是否被用到。"""
+        if device is None:
+            device = next(self.parameters()).device
+
+        def _fmt_vec(vec, n=5):
+            flat = vec.detach().float().reshape(-1)
+            return [round(float(x), 6) for x in flat[:n].tolist()]
+
+        lines = ["=== Task conditioning diagnostics ==="]
+        report = {"enabled": False, "task_token_is_none": True}
+
+        if self.task_embed is None:
+            lines.append("task_embed: None -> task_token 始终为 None（未启用任务条件化）")
+            print("\n".join(lines))
+            return report
+
+        weight = self.task_embed.weight
+        row_norms = weight.norm(dim=1)
+        report.update(
+            {
+                "enabled": True,
+                "task_token_is_none": False,
+                "num_tasks": self.num_tasks,
+                "embed_dim": int(weight.shape[1]),
+            }
+        )
+        lines.append(f"task_embed: nn.Embedding(num_tasks={self.num_tasks}, dim={weight.shape[1]})")
+        lines.append(
+            f"task_embed.weight: shape={tuple(weight.shape)}, "
+            f"requires_grad={weight.requires_grad}, "
+            f"std={weight.std().item():.6f}, mean={weight.mean().item():.6f}"
+        )
+        lines.append(
+            f"  per-row L2 norm: min={row_norms.min().item():.4f}, "
+            f"max={row_norms.max().item():.4f}, mean={row_norms.mean().item():.4f}"
+        )
+
+        valid_task_ids = []
+        for tid in task_ids:
+            tid = int(tid)
+            if tid < 0 or tid >= self.num_tasks:
+                lines.append(f"task_id={tid}: 跳过（超出 [0, {self.num_tasks})）")
+                continue
+            valid_task_ids.append(tid)
+            tid_tensor = torch.tensor([tid], dtype=torch.long, device=device)
+            task_token = self.task_embed(tid_tensor).unsqueeze(1)
+            lines.append(
+                f"task_id={tid}: task_token is None? {task_token is None}, "
+                f"shape={tuple(task_token.shape)}, norm={task_token.norm().item():.4f}, "
+                f"first5={_fmt_vec(task_token)}"
+            )
+
+        if len(valid_task_ids) >= 2:
+            emb_a = self.task_embed(torch.tensor([valid_task_ids[0]], device=device))
+            emb_b = self.task_embed(torch.tensor([valid_task_ids[1]], device=device))
+            l2 = (emb_a - emb_b).norm().item()
+            cos = torch.nn.functional.cosine_similarity(emb_a, emb_b, dim=1).item()
+            lines.append(
+                f"embedding 差异 task {valid_task_ids[0]} vs {valid_task_ids[1]}: "
+                f"L2={l2:.4f}, cosine={cos:.4f}"
+            )
+            report["embed_l2_task01"] = l2
+            report["embed_cos_task01"] = cos
+
+        state_dim = self.input_proj_robot_state.in_features
+        num_cam = len(self.camera_names)
+        if qpos is None:
+            qpos = torch.zeros(1, state_dim, dtype=torch.float32, device=device)
+        if image is None and self.backbones is not None:
+            h, w = image_size
+            image = torch.rand(1, num_cam, 3, h, w, dtype=torch.float32, device=device)
+
+        was_training = self.training
+        self.eval()
+
+        if len(valid_task_ids) >= 2 and image is not None:
+            tid0 = torch.tensor([valid_task_ids[0]], dtype=torch.long, device=device)
+            tid1 = torch.tensor([valid_task_ids[1]], dtype=torch.long, device=device)
+            a_hat_0, _, _ = self(qpos, image, None, actions=None, task_id=tid0)
+            a_hat_1, _, _ = self(qpos, image, None, actions=None, task_id=tid1)
+            action_diff = (a_hat_0 - a_hat_1).abs().mean().item()
+            lines.append(
+                f"推理 forward（同 qpos/image，不同 task_id）: "
+                f"mean|action[{valid_task_ids[0]}]-action[{valid_task_ids[1]}|={action_diff:.6f}"
+            )
+            report["infer_action_mean_abs_diff"] = action_diff
+
+        if len(valid_task_ids) >= 1 and image is not None:
+            tid = torch.tensor([valid_task_ids[0]], dtype=torch.long, device=device)
+            dummy_actions = torch.zeros(
+                1, self.num_queries, state_dim, dtype=torch.float32, device=device
+            )
+            dummy_is_pad = torch.zeros(1, self.num_queries, dtype=torch.bool, device=device)
+            _, _, (mu, logvar) = self(
+                qpos,
+                image,
+                None,
+                actions=dummy_actions,
+                is_pad=dummy_is_pad,
+                task_id=tid,
+            )
+            lines.append(
+                f"训练 encoder 路径（含 task_token）: mu norm={mu.norm().item():.4f}, "
+                f"logvar mean={logvar.mean().item():.4f}"
+            )
+            report["train_mu_norm"] = float(mu.norm().item())
+
+        if was_training:
+            self.train()
+        else:
+            self.eval()
+
+        print("\n".join(lines))
+        return report
 
 
 class CNNMLP(nn.Module):

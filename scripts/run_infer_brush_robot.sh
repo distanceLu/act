@@ -61,8 +61,8 @@ python3 scripts/infer_brush_robot.py \
   --task_name brush_tool_pose_2026_06_15 \
   --ckpt_dir "${CKPT_DIR}" \
   --policy_class ACT \
-  --kl_weight 10 \
-  --chunk_size 30 \
+  --kl_weight "${INFER_KL_WEIGHT:-10}" \
+  --chunk_size "${INFER_CHUNK_SIZE:-15}" \
   --hidden_dim 512 \
   --dim_feedforward 3200 \
   --max_timesteps 200 \
