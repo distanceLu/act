@@ -7,7 +7,7 @@ low-level ``env.step`` calls. Discrete ACT keeps policy ratios at the finest
 ``(chunk, action_dim)`` granularity.
 
 Example:
-    CUDA_VISIBLE_DEVICES=5 python rl/ppo_draw_triangle_discrete_replay.py \
+    CUDA_VISIBLE_DEVICES=2 python rl/ppo_draw_triangle_discrete_replay.py \
         --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --total-timesteps 100000 \
@@ -21,6 +21,7 @@ Example:
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import sys
@@ -409,6 +410,7 @@ def main(args: Args) -> None:
 
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
     output_dir = Path(args.output_dir or Path(args.ckpt_dir) / "ppo_finetune_discrete_replay")
+    run_dir = output_dir / "runs" / run_name
 
     if args.track:
         import wandb
@@ -422,7 +424,11 @@ def main(args: Args) -> None:
             save_code=True,
         )
 
-    writer = SummaryWriter(str(output_dir / "runs" / run_name))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / "args.json").open("w", encoding="utf-8") as f:
+        json.dump(vars(args), f, indent=2, sort_keys=True)
+
+    writer = SummaryWriter(str(run_dir))
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % "\n".join([f"|{key}|{value}|" for key, value in vars(args).items()]),
