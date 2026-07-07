@@ -80,6 +80,7 @@ def main(args):
                          'camera_names': camera_names,
                          'state_dim': state_dim,
                          'num_tasks': num_tasks,
+                         'action_type': action_type,
                          }
         if action_type == 'discrete':
             policy_config.update({
@@ -100,6 +101,7 @@ def main(args):
         'state_dim': state_dim,
         'lr': args['lr'],
         'policy_class': policy_class,
+        'action_type': action_type,
         'onscreen_render': onscreen_render,
         'policy_config': policy_config,
         'task_name': task_name,

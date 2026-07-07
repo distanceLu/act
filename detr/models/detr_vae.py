@@ -33,7 +33,18 @@ def get_sinusoid_encoding_table(n_position, d_hid):
 
 class DETRVAE(nn.Module):
     """ This is the DETR module that performs object detection """
-    def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names, num_tasks=0):
+    def __init__(
+        self,
+        backbones,
+        transformer,
+        encoder,
+        state_dim,
+        num_queries,
+        camera_names,
+        action_type="continuous",
+        num_action_bins=0,
+        num_tasks=0,
+    ):
         """ Initializes the model.
         Parameters:
             backbones: torch module of the backbone to be used. See backbone.py
@@ -41,7 +52,6 @@ class DETRVAE(nn.Module):
             state_dim: robot state dimension of the environment
             num_queries: number of object queries, ie detection slot. This is the maximal number of objects
                          DETR can detect in a single image. For COCO, we recommend 100 queries.
-            num_tasks: number of distinct task ids for task-conditioned policies. 0 disables conditioning.
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
         """
         super().__init__()
@@ -49,10 +59,20 @@ class DETRVAE(nn.Module):
         self.camera_names = camera_names
         self.transformer = transformer
         self.encoder = encoder
-        self.num_tasks = num_tasks
+        self.state_dim = state_dim
+        self.action_type = action_type
+        self.num_action_bins = num_action_bins
+        self.num_tasks = int(num_tasks or 0)
         hidden_dim = transformer.d_model
-        self.task_embed = nn.Embedding(num_tasks, hidden_dim) if num_tasks > 0 else None
-        self.action_head = nn.Linear(hidden_dim, state_dim)
+        if action_type == "continuous":
+            action_output_dim = state_dim
+        elif action_type == "discrete":
+            if num_action_bins <= 1:
+                raise ValueError("num_action_bins must be > 1 for discrete ACT")
+            action_output_dim = state_dim * num_action_bins
+        else:
+            raise ValueError(f"Unsupported action_type: {action_type}")
+        self.action_head = nn.Linear(hidden_dim, action_output_dim)
         self.is_pad_head = nn.Linear(hidden_dim, 1)
         self.query_embed = nn.Embedding(num_queries, hidden_dim)
         if backbones is not None:
@@ -72,15 +92,22 @@ class DETRVAE(nn.Module):
         self.encoder_action_proj = nn.Linear(state_dim, hidden_dim) # project action to embedding
         self.encoder_joint_proj = nn.Linear(state_dim, hidden_dim)  # project qpos to embedding
         self.latent_proj = nn.Linear(hidden_dim, self.latent_dim*2) # project hidden state to latent std, var
-        # CVAE encoder sequence: [CLS], (task), qpos, a_seq. Task token only added when conditioning is on.
-        encoder_extra_tokens = 1 + 1 + num_queries + (1 if num_tasks > 0 else 0)
-        self.register_buffer('pos_table', get_sinusoid_encoding_table(encoder_extra_tokens, hidden_dim))
+        encoder_seq_len = 1 + 1 + num_queries + (1 if self.num_tasks > 0 else 0)
+        self.register_buffer('pos_table', get_sinusoid_encoding_table(encoder_seq_len, hidden_dim))
 
         # decoder extra parameters
         self.latent_out_proj = nn.Linear(self.latent_dim, hidden_dim) # project latent sample to embedding
-        # learned position embedding for proprio, latent, and (optionally) task token
-        decoder_extra_tokens = 2 + (1 if num_tasks > 0 else 0)
-        self.additional_pos_embed = nn.Embedding(decoder_extra_tokens, hidden_dim)
+        extra_pos_tokens = 3 if self.num_tasks > 0 else 2
+        self.additional_pos_embed = nn.Embedding(extra_pos_tokens, hidden_dim)
+        if self.num_tasks > 0:
+            self.task_embed = nn.Embedding(self.num_tasks, hidden_dim)
+
+    def _task_input(self, qpos: torch.Tensor, task_id: torch.Tensor | None) -> torch.Tensor | None:
+        if self.num_tasks <= 0:
+            return None
+        if task_id is None:
+            task_id = torch.zeros(qpos.shape[0], dtype=torch.long, device=qpos.device)
+        return self.task_embed(task_id.long())
 
     def forward(self, qpos, image, env_state, actions=None, is_pad=None, task_id=None):
         """
@@ -88,19 +115,9 @@ class DETRVAE(nn.Module):
         image: batch, num_cam, channel, height, width
         env_state: None
         actions: batch, seq, action_dim
-        task_id: batch (long) task indices, or None when task conditioning is disabled
         """
         is_training = actions is not None # train or val
         bs, _ = qpos.shape
-
-        # task conditioning embedding: (bs, 1, hidden_dim) or None
-        task_token = None
-        if self.task_embed is not None:
-            if task_id is None:
-                task_id = torch.zeros(bs, dtype=torch.long, device=qpos.device)
-            task_id = task_id.to(qpos.device).long().view(bs)
-            task_token = self.task_embed(task_id).unsqueeze(1)  # (bs, 1, hidden_dim)
-
         ### Obtain latent z from action sequence
         if is_training:
             # project action sequence to embedding dim, and concat with a CLS token
@@ -109,20 +126,23 @@ class DETRVAE(nn.Module):
             qpos_embed = torch.unsqueeze(qpos_embed, axis=1)  # (bs, 1, hidden_dim)
             cls_embed = self.cls_embed.weight # (1, hidden_dim)
             cls_embed = torch.unsqueeze(cls_embed, axis=0).repeat(bs, 1, 1) # (bs, 1, hidden_dim)
-            if task_token is not None:
-                # CLS, task, qpos, a_seq
-                encoder_input = torch.cat([cls_embed, task_token, qpos_embed, action_embed], axis=1)
-                num_extra = 3  # cls + task + qpos are never padded
-            else:
-                encoder_input = torch.cat([cls_embed, qpos_embed, action_embed], axis=1) # (bs, seq+1, hidden_dim)
-                num_extra = 2  # cls + qpos
-            encoder_input = encoder_input.permute(1, 0, 2) # (seq+extra, bs, hidden_dim)
-            # do not mask cls/task/qpos tokens
-            cls_joint_is_pad = torch.full((bs, num_extra), False).to(qpos.device) # False: not a padding
-            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+extra)
+            encoder_tokens = [cls_embed, qpos_embed]
+            prefix_pad_count = 2
+            if self.num_tasks > 0:
+                if task_id is None:
+                    task_id = torch.zeros(bs, dtype=torch.long, device=qpos.device)
+                task_embed = torch.unsqueeze(self.task_embed(task_id.long()), axis=1)
+                encoder_tokens.append(task_embed)
+                prefix_pad_count = 3
+            encoder_tokens.append(action_embed)
+            encoder_input = torch.cat(encoder_tokens, axis=1) # (bs, seq+prefix, hidden_dim)
+            encoder_input = encoder_input.permute(1, 0, 2) # (seq+prefix, bs, hidden_dim)
+            # do not mask cls / qpos / optional task tokens
+            cls_joint_is_pad = torch.full((bs, prefix_pad_count), False).to(qpos.device) # False: not a padding
+            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+prefix)
             # obtain position embedding
             pos_embed = self.pos_table.clone().detach()
-            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+extra, 1, hidden_dim)
+            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+1, 1, hidden_dim)
             # query model
             encoder_output = self.encoder(encoder_input, pos=pos_embed, src_key_padding_mask=is_pad)
             encoder_output = encoder_output[0] # take cls output only
@@ -151,8 +171,17 @@ class DETRVAE(nn.Module):
             # fold camera dimension into width dimension
             src = torch.cat(all_cam_features, axis=3)
             pos = torch.cat(all_cam_pos, axis=3)
-            decoder_task_token = task_token.squeeze(1) if task_token is not None else None
-            hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input, self.additional_pos_embed.weight, task_input=decoder_task_token)[0]
+            task_input = self._task_input(qpos, task_id)
+            hs = self.transformer(
+                src,
+                None,
+                self.query_embed.weight,
+                pos,
+                latent_input,
+                proprio_input,
+                self.additional_pos_embed.weight,
+                task_input=task_input,
+            )[0]
         else:
             qpos = self.input_proj_robot_state(qpos)
             env_state = self.input_proj_env_state(env_state)
@@ -164,129 +193,6 @@ class DETRVAE(nn.Module):
         is_pad_hat = self.is_pad_head(hs)
         return a_hat, is_pad_hat, [mu, logvar]
 
-    @torch.no_grad()
-    def diagnose_task_conditioning(
-        self,
-        device=None,
-        task_ids=(0, 1),
-        qpos=None,
-        image=None,
-        image_size=(256, 320),
-    ):
-        """加载 checkpoint 后调用：打印 task_embed / task_token 是否存在、是否被用到。"""
-        if device is None:
-            device = next(self.parameters()).device
-
-        def _fmt_vec(vec, n=5):
-            flat = vec.detach().float().reshape(-1)
-            return [round(float(x), 6) for x in flat[:n].tolist()]
-
-        lines = ["=== Task conditioning diagnostics ==="]
-        report = {"enabled": False, "task_token_is_none": True}
-
-        if self.task_embed is None:
-            lines.append("task_embed: None -> task_token 始终为 None（未启用任务条件化）")
-            print("\n".join(lines))
-            return report
-
-        weight = self.task_embed.weight
-        row_norms = weight.norm(dim=1)
-        report.update(
-            {
-                "enabled": True,
-                "task_token_is_none": False,
-                "num_tasks": self.num_tasks,
-                "embed_dim": int(weight.shape[1]),
-            }
-        )
-        lines.append(f"task_embed: nn.Embedding(num_tasks={self.num_tasks}, dim={weight.shape[1]})")
-        lines.append(
-            f"task_embed.weight: shape={tuple(weight.shape)}, "
-            f"requires_grad={weight.requires_grad}, "
-            f"std={weight.std().item():.6f}, mean={weight.mean().item():.6f}"
-        )
-        lines.append(
-            f"  per-row L2 norm: min={row_norms.min().item():.4f}, "
-            f"max={row_norms.max().item():.4f}, mean={row_norms.mean().item():.4f}"
-        )
-
-        valid_task_ids = []
-        for tid in task_ids:
-            tid = int(tid)
-            if tid < 0 or tid >= self.num_tasks:
-                lines.append(f"task_id={tid}: 跳过（超出 [0, {self.num_tasks})）")
-                continue
-            valid_task_ids.append(tid)
-            tid_tensor = torch.tensor([tid], dtype=torch.long, device=device)
-            task_token = self.task_embed(tid_tensor).unsqueeze(1)
-            lines.append(
-                f"task_id={tid}: task_token is None? {task_token is None}, "
-                f"shape={tuple(task_token.shape)}, norm={task_token.norm().item():.4f}, "
-                f"first5={_fmt_vec(task_token)}"
-            )
-
-        if len(valid_task_ids) >= 2:
-            emb_a = self.task_embed(torch.tensor([valid_task_ids[0]], device=device))
-            emb_b = self.task_embed(torch.tensor([valid_task_ids[1]], device=device))
-            l2 = (emb_a - emb_b).norm().item()
-            cos = torch.nn.functional.cosine_similarity(emb_a, emb_b, dim=1).item()
-            lines.append(
-                f"embedding 差异 task {valid_task_ids[0]} vs {valid_task_ids[1]}: "
-                f"L2={l2:.4f}, cosine={cos:.4f}"
-            )
-            report["embed_l2_task01"] = l2
-            report["embed_cos_task01"] = cos
-
-        state_dim = self.input_proj_robot_state.in_features
-        num_cam = len(self.camera_names)
-        if qpos is None:
-            qpos = torch.zeros(1, state_dim, dtype=torch.float32, device=device)
-        if image is None and self.backbones is not None:
-            h, w = image_size
-            image = torch.rand(1, num_cam, 3, h, w, dtype=torch.float32, device=device)
-
-        was_training = self.training
-        self.eval()
-
-        if len(valid_task_ids) >= 2 and image is not None:
-            tid0 = torch.tensor([valid_task_ids[0]], dtype=torch.long, device=device)
-            tid1 = torch.tensor([valid_task_ids[1]], dtype=torch.long, device=device)
-            a_hat_0, _, _ = self(qpos, image, None, actions=None, task_id=tid0)
-            a_hat_1, _, _ = self(qpos, image, None, actions=None, task_id=tid1)
-            action_diff = (a_hat_0 - a_hat_1).abs().mean().item()
-            lines.append(
-                f"推理 forward（同 qpos/image，不同 task_id）: "
-                f"mean|action[{valid_task_ids[0]}]-action[{valid_task_ids[1]}|={action_diff:.6f}"
-            )
-            report["infer_action_mean_abs_diff"] = action_diff
-
-        if len(valid_task_ids) >= 1 and image is not None:
-            tid = torch.tensor([valid_task_ids[0]], dtype=torch.long, device=device)
-            dummy_actions = torch.zeros(
-                1, self.num_queries, state_dim, dtype=torch.float32, device=device
-            )
-            dummy_is_pad = torch.zeros(1, self.num_queries, dtype=torch.bool, device=device)
-            _, _, (mu, logvar) = self(
-                qpos,
-                image,
-                None,
-                actions=dummy_actions,
-                is_pad=dummy_is_pad,
-                task_id=tid,
-            )
-            lines.append(
-                f"训练 encoder 路径（含 task_token）: mu norm={mu.norm().item():.4f}, "
-                f"logvar mean={logvar.mean().item():.4f}"
-            )
-            report["train_mu_norm"] = float(mu.norm().item())
-
-        if was_training:
-            self.train()
-        else:
-            self.eval()
-
-        print("\n".join(lines))
-        return report
 
 
 class CNNMLP(nn.Module):
@@ -396,7 +302,9 @@ def build(args):
         state_dim=state_dim,
         num_queries=args.num_queries,
         camera_names=args.camera_names,
-        num_tasks=getattr(args, 'num_tasks', 0),
+        action_type=getattr(args, "action_type", "continuous"),
+        num_action_bins=getattr(args, "num_action_bins", 0),
+        num_tasks=getattr(args, "num_tasks", 0),
     )
 
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)

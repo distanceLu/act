@@ -7,7 +7,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
 DATASET_DIR="/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5"
-CKPT_DIR="/mnt/data/lcx/act/ckpt/draw_triangle_discrete"
+CKPT_DIR="/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete"
 
 if [[ ! -f "${DATASET_DIR}/episode_0.hdf5" ]]; then
   cat >&2 <<EOF

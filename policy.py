@@ -27,6 +27,11 @@ class ACTPolicy(nn.Module):
             self.register_buffer('action_bin_centers', bin_centers)
         print(f'KL Weight {self.kl_weight}')
 
+    def discretize_normalized_actions(self, actions):
+        actions = actions.clamp(self.action_bin_min, self.action_bin_max)
+        scaled = (actions - self.action_bin_min) / (self.action_bin_max - self.action_bin_min)
+        return torch.round(scaled * (self.num_action_bins - 1)).long()
+
     def __call__(self, qpos, image, actions=None, is_pad=None, task_id=None):
         env_state = None
         normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],

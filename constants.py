@@ -3,7 +3,7 @@ import pathlib
 ### Task parameters
 DATA_DIR = '<put your data dir here>'
 BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
-BRUSH_HDF5_DATA_DIR = '/home/shugen/yanjie/act/data/brush_hdf5/2026-06-15'
+BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_46'
 DRAW_TRIANGLE_RAW_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning'
 DRAW_TRIANGLE_HDF5_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5'
 
@@ -18,7 +18,7 @@ TASK_CONFIGS = {
     'brush_tool_pose_2026_06_15': {
         'dataset_dir': BRUSH_HDF5_DATA_DIR,
         'raw_dataset_dir': BRUSH_RAW_DATA_DIR,
-        'num_episodes': 31,
+        'num_episodes': 46,
         'episode_len': None,
         'state_dim': 6,
         'camera_names': ['pool', 'scan_2d', 'paper_aruco'],

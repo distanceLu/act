@@ -8,7 +8,7 @@ low-level ``env.step`` calls. Discrete ACT keeps policy ratios at the finest
 
 Example:
     CUDA_VISIBLE_DEVICES=4 python rl/ppo_draw_triangle_discrete.py \
-        --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
+        --ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --total-timesteps 100000 \
         --num-steps 512 \
@@ -85,7 +85,7 @@ class Args:
     # ManiSkill / ACT arguments
     env_id: str = "DrawTriangle-v1"
     """the ManiSkill environment id"""
-    ckpt_dir: str = "/mnt/data/lcx/act/ckpt/draw_triangle_discrete"
+    ckpt_dir: str = "/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete"
     """directory containing discrete ACT checkpoint and dataset_stats.pkl"""
     ckpt_name: str = "policy_best.ckpt"
     """ACT checkpoint filename inside --ckpt-dir"""

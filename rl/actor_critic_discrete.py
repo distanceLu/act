@@ -3,7 +3,7 @@ Minimal discrete ACT rollout on ManiSkill DrawTriangle-v1.
 
 Example:
     CUDA_VISIBLE_DEVICES=1 python rl/actor_critic_discrete.py \
-        --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle_discrete \
+        --ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --num-episodes 10 \
         --save-video \
@@ -405,7 +405,7 @@ def main(args: argparse.Namespace):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt-dir", default=str(REPO_ROOT / "ckpt" / "draw_triangle_discrete"))
+    parser.add_argument("--ckpt-dir", default="/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete")
     parser.add_argument("--ckpt-name", default="policy_best.ckpt")
     parser.add_argument("--replan-interval", type=int, default=30)
     parser.add_argument("--camera-names", default="base_camera")

@@ -435,6 +435,15 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
     detected_num_tasks = 0
     if "model.task_embed.weight" in raw_state_dict:
         detected_num_tasks = int(raw_state_dict["model.task_embed.weight"].shape[0])
+    detected_chunk_size = 0
+    if "model.query_embed.weight" in raw_state_dict:
+        detected_chunk_size = int(raw_state_dict["model.query_embed.weight"].shape[0])
+    if detected_chunk_size and args.chunk_size != detected_chunk_size:
+        print(
+            f"WARNING: --chunk_size={args.chunk_size} 与权重 query_embed 行数({detected_chunk_size})不一致，"
+            f"自动改用 {detected_chunk_size}"
+        )
+        args.chunk_size = detected_chunk_size
     if args.num_tasks <= 0:
         args.num_tasks = detected_num_tasks
     elif detected_num_tasks and args.num_tasks != detected_num_tasks:
@@ -634,7 +643,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--policy_class", default="ACT", choices=["ACT", "CNNMLP"])
     parser.add_argument("--device", default="cuda")
 
-    parser.add_argument("--chunk_size", type=int, default=30)
+    parser.add_argument("--chunk_size", type=int, default=15)
     parser.add_argument("--action_lookahead", type=int, default=0, help="非 temporal_agg 模式下，取 chunk 中更远的未来动作")
     parser.add_argument("--kl_weight", type=int, default=10)
     parser.add_argument("--hidden_dim", type=int, default=512)
