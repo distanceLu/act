@@ -24,10 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rl.draw_triangle_cameras import (  # noqa: E402
+    DEFAULT_CAMERA_HEIGHT,
+    DEFAULT_CAMERA_NAMES,
+    DEFAULT_CAMERA_WIDTH,
+    describe_draw_triangle_cameras,
+    draw_triangle_env_id_for_cameras,
+    draw_triangle_env_kwargs_for_cameras,
+    parse_camera_names,
+)
+
 
 DEFAULT_RAW_DIR = Path("/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning")
 DEFAULT_OUT_DIR = Path("/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5")
-CAMERA_NAME = "base_camera"
 PANDA_STICK_QPOS = slice(13, 20)
 PANDA_STICK_QVEL = slice(20, 27)
 
@@ -49,8 +58,8 @@ def first_env(value):
     return value
 
 
-def get_rgb(obs):
-    image = first_env(obs["sensor_data"][CAMERA_NAME]["rgb"])
+def get_rgb(obs, camera_name):
+    image = first_env(obs["sensor_data"][camera_name]["rgb"])
     image = image[..., :3]
     if image.dtype != np.uint8:
         if image.max(initial=0) <= 1.0:
@@ -59,12 +68,18 @@ def get_rgb(obs):
     return image
 
 
-def make_env(args):
+def make_env(args, camera_names):
     import mani_skill.envs  # noqa: F401
 
     render_mode = None if args.render_mode == "none" else args.render_mode
+    env_kwargs = draw_triangle_env_kwargs_for_cameras(
+        camera_names,
+        width=args.camera_width,
+        height=args.camera_height,
+        shader_pack=args.shader,
+    )
     return gym.make(
-        "DrawTriangle-v1",
+        draw_triangle_env_id_for_cameras(camera_names),
         obs_mode="rgb",
         control_mode="pd_joint_pos",
         render_mode=render_mode,
@@ -72,7 +87,7 @@ def make_env(args):
         num_envs=1,
         sim_backend=args.sim_backend,
         render_backend=args.render_backend,
-        sensor_configs=dict(shader_pack=args.shader),
+        **env_kwargs,
     )
 
 
@@ -82,15 +97,17 @@ def episode_metadata(raw_dir):
     return {episode["episode_id"]: episode for episode in data["episodes"]}
 
 
-def write_episode(out_path, traj_group, images, compression):
+def write_episode(out_path, traj_group, images_by_camera, camera_names, compression):
     actions = traj_group["actions"][()].astype(np.float32)
     robot_state = traj_group["env_states/articulations/panda_stick"][()].astype(np.float32)
 
     horizon = actions.shape[0]
     qpos = robot_state[:horizon, PANDA_STICK_QPOS]
     qvel = robot_state[:horizon, PANDA_STICK_QVEL]
-    if images.shape[0] != horizon:
-        raise ValueError(f"Image/action length mismatch for {out_path}: {images.shape[0]} vs {horizon}")
+    for camera_name in camera_names:
+        images = images_by_camera[camera_name]
+        if images.shape[0] != horizon:
+            raise ValueError(f"Image/action length mismatch for {out_path} {camera_name}: {images.shape[0]} vs {horizon}")
 
     image_compression = None if compression == "none" else compression
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,24 +118,27 @@ def write_episode(out_path, traj_group, images, compression):
         root.attrs["state_dim"] = 7
         root.attrs["raw_qpos_semantics"] = "panda_stick_joint_qpos"
         root.attrs["action_semantics"] = "pd_joint_pos_target"
+        root.attrs["camera_names"] = np.array(camera_names, dtype=h5py.string_dtype(encoding="utf-8"))
 
         obs = root.create_group("observations")
         obs.create_dataset("qpos", data=qpos)
         obs.create_dataset("qvel", data=qvel)
 
         image_group = obs.create_group("images")
-        height, width = images.shape[1:3]
-        image_group.create_dataset(
-            CAMERA_NAME,
-            data=images,
-            dtype="uint8",
-            chunks=(1, height, width, 3),
-            compression=image_compression,
-        )
+        for camera_name in camera_names:
+            images = images_by_camera[camera_name]
+            height, width = images.shape[1:3]
+            image_group.create_dataset(
+                camera_name,
+                data=images,
+                dtype="uint8",
+                chunks=(1, height, width, 3),
+                compression=image_compression,
+            )
         root.create_dataset("action", data=actions)
 
 
-def convert_episode(env, traj_group, episode, out_path, compression):
+def convert_episode(env, traj_group, episode, out_path, camera_names, compression):
     from mani_skill.trajectory import utils as trajectory_utils
     from mani_skill.utils import common
 
@@ -129,14 +149,18 @@ def convert_episode(env, traj_group, episode, out_path, compression):
 
     env.reset(seed=episode["episode_seed"], options=episode.get("reset_kwargs", {}).get("options", {}))
 
-    images = []
+    image_lists = {camera_name: [] for camera_name in camera_names}
     for t in range(horizon):
         env.unwrapped.set_state_dict(common.batch(env_states[t]))
         obs = env.unwrapped.get_obs()
-        images.append(get_rgb(obs))
-    images = np.stack(images, axis=0)
+        for camera_name in camera_names:
+            image_lists[camera_name].append(get_rgb(obs, camera_name))
+    images_by_camera = {
+        camera_name: np.stack(images, axis=0)
+        for camera_name, images in image_lists.items()
+    }
 
-    write_episode(out_path, traj_group, images, compression)
+    write_episode(out_path, traj_group, images_by_camera, camera_names, compression)
 
 
 def parse_args():
@@ -147,6 +171,10 @@ def parse_args():
     parser.add_argument("--start-episode", type=int, default=0)
     parser.add_argument("--compression", default="lzf", choices=["none", "lzf", "gzip"])
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--camera-names", default=DEFAULT_CAMERA_NAMES,
+                        help=f"comma-separated cameras; {describe_draw_triangle_cameras()}")
+    parser.add_argument("--camera-width", type=int, default=DEFAULT_CAMERA_WIDTH)
+    parser.add_argument("--camera-height", type=int, default=DEFAULT_CAMERA_HEIGHT)
     parser.add_argument("--sim-backend", default="auto", choices=["auto", "cpu", "gpu", "physx_cpu", "physx_gpu"])
     parser.add_argument("--render-backend", default="gpu", choices=["gpu", "cpu", "none"])
     parser.add_argument("--render-mode", default="rgb_array")
@@ -161,7 +189,8 @@ def main():
         raise FileNotFoundError(traj_path)
 
     episodes = episode_metadata(args.raw_dir)
-    env = make_env(args)
+    camera_names = parse_camera_names(args.camera_names)
+    env = make_env(args, camera_names)
     try:
         with h5py.File(traj_path, "r") as src:
             keys = numeric_traj_keys(src)
@@ -174,11 +203,11 @@ def main():
                 out_path = args.out_dir / f"episode_{episode_id}.hdf5"
                 if out_path.exists() and not args.overwrite:
                     continue
-                convert_episode(env, src[key], episodes[episode_id], out_path, args.compression)
+                convert_episode(env, src[key], episodes[episode_id], out_path, camera_names, args.compression)
     finally:
         env.close()
 
-    print(f"Converted data written to {args.out_dir}")
+    print(f"Converted cameras {camera_names} to {args.out_dir}")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 """
 DETR model and criterion classes.
 """
+from __future__ import annotations
+
 import torch
 from torch import nn
 from torch.autograd import Variable

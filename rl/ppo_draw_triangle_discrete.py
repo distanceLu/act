@@ -63,6 +63,7 @@ from dense_draw_triangle_reward import (  # noqa: E402
     DenseDrawTriangleRewardWrapper,
     parse_qpos,
 )
+from rl.draw_triangle_cameras import DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH  # noqa: E402
 
 
 @dataclass
@@ -101,6 +102,12 @@ class Args:
     """ManiSkill sim backend"""
     render_backend: str = "gpu"
     """ManiSkill render backend"""
+    camera_width: int = DEFAULT_CAMERA_WIDTH
+    """camera observation width"""
+    camera_height: int = DEFAULT_CAMERA_HEIGHT
+    """camera observation height"""
+    shader: str = "default"
+    """ManiSkill camera shader pack"""
     num_action_bins: int | None = None
     """override number of discrete bins; defaults to checkpoint metadata"""
     action_bin_min: float | None = None
@@ -271,6 +278,10 @@ def make_draw_triangle_env_args(args: Args) -> Any:
     env_args = EnvArgs()
     env_args.render_mode = args.render_mode
     env_args.save_video = False
+    env_args.camera_names = args.camera_names
+    env_args.camera_width = args.camera_width
+    env_args.camera_height = args.camera_height
+    env_args.shader = args.shader
     env_args.sim_backend = args.sim_backend
     env_args.render_backend = args.render_backend
     return env_args

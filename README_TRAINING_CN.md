@@ -76,7 +76,19 @@ cd /home/shugen/yanjie/act
 }
 ```
 
-DrawTriangle 是 7D 仿真动作，单相机 `base_camera`。
+DrawTriangle 是 7D 仿真动作。旧任务 `draw_triangle_motionplanning` 保持单相机 `base_camera` 不变。
+
+如果需要仿真多视角，可使用新增任务 `draw_triangle_motionplanning_multicam`，默认三视角：
+
+```python
+'draw_triangle_motionplanning_multicam': {
+    'dataset_dir': '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5_multicam',
+    'state_dim': 7,
+    'camera_names': ['base_camera', 'left_camera', 'right_camera'],
+}
+```
+
+支持的 DrawTriangle 相机名包括：`base_camera`, `left_camera`, `right_camera`, `front_camera`, `top_camera`。默认旧命令仍是单相机；只有显式传 `--camera-names base_camera,left_camera,right_camera` 或使用 multicam task 时才启用多相机。
 
 训练前请确认对应数据目录下存在：
 
@@ -228,6 +240,55 @@ python3 imitate_episodes.py \
   --save_every 500 \
   --lr 1e-5 \
   --seed 0
+```
+
+### 4.2 DrawTriangle 多视角离散 ACT 训练
+
+旧的单相机任务不变；多视角需要先把 ManiSkill 原始 `trajectory.h5` 重新渲染成包含多路图像的 ACT HDF5：
+
+```bash
+cd /home/shugen/yanjie/act
+conda activate aloha_ms
+
+python3 rl/convert_draw_triangle_trajectory_to_act_hdf5.py \
+  --out-dir /mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5_multicam \
+  --camera-names base_camera,left_camera,right_camera \
+  --overwrite
+```
+
+然后训练一个新的多视角 checkpoint，避免覆盖单相机权重：
+
+```bash
+bash rl/run_train_draw_triangle_discrete_multicam.sh
+```
+
+等价核心命令：
+
+```bash
+python3 imitate_episodes.py \
+  --task_name draw_triangle_motionplanning_multicam \
+  --ckpt_dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete_multicam \
+  --policy_class ACT \
+  --action_type discrete \
+  --num_action_bins 256 \
+  --action_bin_min -3.0 \
+  --action_bin_max 3.0 \
+  --kl_weight 10 \
+  --chunk_size 100 \
+  --hidden_dim 512 \
+  --batch_size 16 \
+  --dim_feedforward 3200 \
+  --num_epochs 2000 \
+  --save_every 500 \
+  --lr 1e-5 \
+  --seed 0
+```
+
+多视角 PPO / rollout 也需要传同样的相机列表，并加载多视角 checkpoint：
+
+```bash
+--ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete_multicam \
+--camera-names base_camera,left_camera,right_camera
 ```
 
 训练完成后同样会保存：

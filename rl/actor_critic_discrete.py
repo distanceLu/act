@@ -34,6 +34,8 @@ for path in (REPO_ROOT, RL_DIR):
         sys.path.insert(0, str(path))
 
 from actor_critic import (  # noqa: E402
+    DEFAULT_CAMERA_HEIGHT,
+    DEFAULT_CAMERA_WIDTH,
     MODEL_DEFAULTS,
     action_to_env_action,
     get_image_tensor,
@@ -409,6 +411,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ckpt-name", default="policy_best.ckpt")
     parser.add_argument("--replan-interval", type=int, default=30)
     parser.add_argument("--camera-names", default="base_camera")
+    parser.add_argument("--camera-width", type=int, default=DEFAULT_CAMERA_WIDTH)
+    parser.add_argument("--camera-height", type=int, default=DEFAULT_CAMERA_HEIGHT)
+    parser.add_argument("--shader", default="default")
     parser.add_argument("--max-steps", type=int, default=300)
     parser.add_argument("--num-episodes", type=int, default=10)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

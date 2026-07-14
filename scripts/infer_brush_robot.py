@@ -391,7 +391,7 @@ class ZmqTargetPublisher:
 
 def build_policy_config(args: argparse.Namespace, camera_names: list[str], state_dim: int) -> dict[str, Any]:
     if args.policy_class == "ACT":
-        return {
+        cfg: dict[str, Any] = {
             "lr": args.lr,
             "num_queries": args.chunk_size,
             "kl_weight": args.kl_weight,
@@ -405,7 +405,13 @@ def build_policy_config(args: argparse.Namespace, camera_names: list[str], state
             "camera_names": camera_names,
             "state_dim": state_dim,
             "num_tasks": args.num_tasks,
+            "action_type": getattr(args, "action_type", "continuous"),
         }
+        if cfg["action_type"] == "discrete":
+            cfg["num_action_bins"] = getattr(args, "num_action_bins", 256)
+            cfg["action_bin_min"] = getattr(args, "action_bin_min", -3.0)
+            cfg["action_bin_max"] = getattr(args, "action_bin_max", 3.0)
+        return cfg
     if args.policy_class == "CNNMLP":
         return {
             "lr": args.lr,
@@ -418,7 +424,34 @@ def build_policy_config(args: argparse.Namespace, camera_names: list[str], state
     raise NotImplementedError(f"Unsupported policy class: {args.policy_class}")
 
 
-def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:
+def _register_numpy_core_shim() -> None:
+    """Allow unpickling dataset_stats saved by numpy>=1.26 inside older numpy (e.g. aloha 1.24)."""
+    import numpy.core as numpy_core
+
+    sys.modules.setdefault("numpy._core", numpy_core)
+    for submodule in ("multiarray", "umath", "_multiarray_umath"):
+        module_name = f"numpy._core.{submodule}"
+        if module_name in sys.modules:
+            continue
+        try:
+            sys.modules[module_name] = __import__(f"numpy.core.{submodule}", fromlist=[submodule])
+        except ImportError:
+            continue
+
+
+def load_dataset_stats(stats_path: Path) -> dict[str, Any]:
+    try:
+        with stats_path.open("rb") as handle:
+            return pickle.load(handle)
+    except ModuleNotFoundError as exc:
+        if "numpy._core" not in str(exc):
+            raise
+        _register_numpy_core_shim()
+        with stats_path.open("rb") as handle:
+            return pickle.load(handle)
+
+
+def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:  # noqa: E501
     ckpt_path = Path(args.ckpt_dir) / args.ckpt_name
     stats_path = Path(args.ckpt_dir) / "dataset_stats.pkl"
     if not ckpt_path.is_file():
@@ -429,6 +462,9 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
     task_config = TASK_CONFIGS[args.task_name]
     camera_names = task_config["camera_names"]
     state_dim = int(task_config.get("state_dim", 14))
+
+    # 先读 stats，用于检测 action_type
+    stats = load_dataset_stats(stats_path)
 
     # detect task-conditioning size from the checkpoint so the user need not pass --num_tasks
     raw_state_dict = torch.load(ckpt_path, map_location=device)
@@ -451,6 +487,23 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
             f"--num_tasks={args.num_tasks} 与权重内 task_embed 行数({detected_num_tasks})不一致"
         )
 
+    # 从 dataset_stats.pkl 自动检测 action_type（discrete / continuous）
+    detected_action_type = stats.get("action_type", "continuous")
+    if getattr(args, "action_type", "auto") in ("auto", "continuous"):
+        # auto 或未显式指定离散时从 stats 覆盖
+        args.action_type = detected_action_type
+    if args.action_type == "discrete":
+        if getattr(args, "num_action_bins", 0) <= 1:
+            args.num_action_bins = int(stats.get("num_action_bins", 256))
+        if not hasattr(args, "action_bin_min"):
+            args.action_bin_min = float(stats.get("action_bin_min", -3.0))
+        if not hasattr(args, "action_bin_max"):
+            args.action_bin_max = float(stats.get("action_bin_max", 3.0))
+        print(
+            f"离散权重: num_action_bins={args.num_action_bins}, "
+            f"action_bin_range=[{args.action_bin_min}, {args.action_bin_max}]"
+        )
+
     policy_config = build_policy_config(args, camera_names, state_dim)
 
     policy = make_policy(args.policy_class, policy_config)
@@ -466,8 +519,6 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
             image_size=(args.image_height, args.image_width),
         )
 
-    with stats_path.open("rb") as handle:
-        stats = pickle.load(handle)
     return policy, {"stats": stats, "camera_names": camera_names, "state_dim": state_dim, "policy_config": policy_config}
 
 
@@ -492,6 +543,14 @@ def validate_target(current: np.ndarray, target: np.ndarray, args: argparse.Name
         )
 
 
+def _decode_discrete(a_hat: torch.Tensor, policy: torch.nn.Module) -> torch.Tensor:
+    """将离散模型输出 logits [B, T, state_dim, bins] → 连续 action [B, T, state_dim]。"""
+    # a_hat shape: [B, T, state_dim, num_action_bins]
+    bin_idx = a_hat.argmax(dim=-1)  # [B, T, state_dim]
+    bin_centers = policy.action_bin_centers  # [num_action_bins]
+    return bin_centers[bin_idx]  # [B, T, state_dim]
+
+
 def infer_action(
     policy: torch.nn.Module,
     qpos: torch.Tensor,
@@ -501,12 +560,19 @@ def infer_action(
     runtime: dict[str, Any],
 ) -> torch.Tensor:
     task_id = runtime.get("task_id")
+    is_discrete = getattr(args, "action_type", "continuous") == "discrete"
+
     if args.policy_class == "CNNMLP":
         return policy(qpos, image)
 
     query_frequency = runtime["query_frequency"]
     if t % query_frequency == 0:
-        runtime["all_actions"] = policy(qpos, image, task_id=task_id)
+        raw = policy(qpos, image, task_id=task_id)
+        # 离散权重推理时 raw shape: [B, T, state_dim, num_bins]；连续时: [B, T, state_dim]
+        if is_discrete:
+            runtime["all_actions"] = _decode_discrete(raw, policy)
+        else:
+            runtime["all_actions"] = raw
         runtime["last_forward_t"] = t
 
     if not args.temporal_agg:
@@ -654,6 +720,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--temporal_agg", action="store_true")
     parser.add_argument("--num_tasks", type=int, default=0, help="任务条件化数量；<=0 时自动从权重检测")
     parser.add_argument("--task_id", type=int, default=0, help="本次推理要执行的轮廓任务 id（0-based）")
+    parser.add_argument(
+        "--action_type", default="auto", choices=["auto", "continuous", "discrete"],
+        help="动作类型；auto 时从 dataset_stats.pkl 自动检测（推荐）"
+    )
+    parser.add_argument("--num_action_bins", type=int, default=0, help="离散 bin 数；<=0 时从 dataset_stats.pkl 自动检测")
+    parser.add_argument("--action_bin_min", type=float, default=-3.0, help="离散 bin 最小值")
+    parser.add_argument("--action_bin_max", type=float, default=3.0, help="离散 bin 最大值")
 
     parser.add_argument("--io_backend", default="ros", choices=["ros", "zmq"])
     parser.add_argument("--pose_topic", default="/tool_pos")

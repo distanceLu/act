@@ -59,6 +59,12 @@ from act_draw_triangle import (  # noqa: E402
     run_episode as run_act_episode,
     to_numpy,
 )
+from rl.draw_triangle_cameras import (  # noqa: E402
+    DEFAULT_CAMERA_HEIGHT,
+    DEFAULT_CAMERA_WIDTH,
+    draw_triangle_env_id_for_cameras,
+    draw_triangle_env_kwargs_for_cameras,
+)
 
 
 LOG_STD_MAX = 2
@@ -101,6 +107,12 @@ class Args:
     """ManiSkill sim backend"""
     render_backend: str = "gpu"
     """ManiSkill render backend"""
+    camera_width: int = DEFAULT_CAMERA_WIDTH
+    """camera observation width"""
+    camera_height: int = DEFAULT_CAMERA_HEIGHT
+    """camera observation height"""
+    shader: str = "default"
+    """ManiSkill camera shader pack"""
 
     # SAC arguments. total_timesteps counts macro steps, not raw env steps.
     total_timesteps: int = 100000
@@ -385,9 +397,17 @@ def sample_random_normalized_action(
 def make_draw_triangle_env(args: Args) -> gym.Env:
     import mani_skill.envs  # noqa: F401
 
+    camera_names = parse_camera_names(args.camera_names)
     render_mode = None if args.render_mode == "none" else args.render_mode
+    env_kwargs = draw_triangle_env_kwargs_for_cameras(
+        camera_names,
+        width=args.camera_width,
+        height=args.camera_height,
+        shader_pack=args.shader,
+    )
+    env_id = draw_triangle_env_id_for_cameras(camera_names) if args.env_id == "DrawTriangle-v1" else args.env_id
     return gym.make(
-        args.env_id,
+        env_id,
         obs_mode="rgb",
         control_mode="pd_joint_pos",
         render_mode=render_mode,
@@ -395,6 +415,7 @@ def make_draw_triangle_env(args: Args) -> gym.Env:
         num_envs=1,
         sim_backend=args.sim_backend,
         render_backend=args.render_backend,
+        **env_kwargs,
     )
 
 

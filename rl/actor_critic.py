@@ -153,8 +153,13 @@ class ACTActorCriticPolicy(nn.Module):
 ACTInferencePolicy = ACTActorCriticPolicy
 
 
-def parse_camera_names(value: str) -> list[str]:
-    return [name.strip() for name in value.split(",") if name.strip()]
+from rl.draw_triangle_cameras import (  # noqa: E402
+    DEFAULT_CAMERA_HEIGHT,
+    DEFAULT_CAMERA_WIDTH,
+    draw_triangle_env_id_for_cameras,
+    draw_triangle_env_kwargs_for_cameras,
+    parse_camera_names,
+)
 
 
 def infer_chunk_size(state_dict: dict[str, torch.Tensor]) -> int:
@@ -251,11 +256,18 @@ def action_to_env_action(act_action: np.ndarray, env: gym.Env) -> np.ndarray:
 def make_env(args: argparse.Namespace):
     import mani_skill.envs  # noqa: F401
 
+    camera_names = parse_camera_names(args.camera_names)
     render_mode = None if args.render_mode == "none" else args.render_mode
     if args.save_video and render_mode is None:
         render_mode = "rgb_array"
+    env_kwargs = draw_triangle_env_kwargs_for_cameras(
+        camera_names,
+        width=getattr(args, "camera_width", DEFAULT_CAMERA_WIDTH),
+        height=getattr(args, "camera_height", DEFAULT_CAMERA_HEIGHT),
+        shader_pack=getattr(args, "shader", "default"),
+    )
     return gym.make(
-        "DrawTriangle-v1",
+        draw_triangle_env_id_for_cameras(camera_names),
         obs_mode="rgb",
         control_mode="pd_joint_pos",
         render_mode=render_mode,
@@ -263,6 +275,7 @@ def make_env(args: argparse.Namespace):
         num_envs=1,
         sim_backend=args.sim_backend,
         render_backend=args.render_backend,
+        **env_kwargs,
     )
 
 
@@ -401,6 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ckpt-name", default="policy_best.ckpt")
     parser.add_argument("--replan-interval", type=int, default=30)
     parser.add_argument("--camera-names", default="base_camera")
+    parser.add_argument("--camera-width", type=int, default=DEFAULT_CAMERA_WIDTH)
+    parser.add_argument("--camera-height", type=int, default=DEFAULT_CAMERA_HEIGHT)
+    parser.add_argument("--shader", default="default")
     parser.add_argument("--max-steps", type=int, default=300)
     parser.add_argument("--num-episodes", type=int, default=10)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

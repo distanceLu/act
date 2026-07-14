@@ -4,8 +4,10 @@ import pathlib
 DATA_DIR = '<put your data dir here>'
 BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
 BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_46'
-DRAW_TRIANGLE_RAW_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning'
+DRAW_TRIANGLE_RAW_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/draw_triangle_raw/DrawTriangle-v1/motionplanning'
 DRAW_TRIANGLE_HDF5_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5'
+DRAW_TRIANGLE_MULTICAM_HDF5_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5_multicam'
+DRAW_TRIANGLE_REALCAM_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/draw_triangle_hdf5_realcam'
 
 def count_contiguous_episodes(dataset_dir, default):
     dataset_dir = pathlib.Path(dataset_dir)
@@ -33,6 +35,26 @@ TASK_CONFIGS = {
         'episode_len': None,
         'state_dim': 7,
         'camera_names': ['base_camera'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+    },
+    'draw_triangle_motionplanning_multicam': {
+        'dataset_dir': DRAW_TRIANGLE_MULTICAM_HDF5_DATA_DIR,
+        'raw_dataset_dir': DRAW_TRIANGLE_RAW_DATA_DIR,
+        'num_episodes': count_contiguous_episodes(DRAW_TRIANGLE_MULTICAM_HDF5_DATA_DIR, 1000),
+        'episode_len': None,
+        'state_dim': 7,
+        'camera_names': ['base_camera', 'left_camera', 'right_camera'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+    },
+    'draw_triangle_motionplanning_realcam': {
+        'dataset_dir': DRAW_TRIANGLE_REALCAM_HDF5_DATA_DIR,
+        'raw_dataset_dir': DRAW_TRIANGLE_RAW_DATA_DIR,
+        'num_episodes': count_contiguous_episodes(DRAW_TRIANGLE_REALCAM_HDF5_DATA_DIR, 1000),
+        'episode_len': None,
+        'state_dim': 7,
+        'camera_names': ['pool', 'scan_2d', 'paper_aruco'],
         'action_offset': 0,
         'real_robot_eval': False,
     },
