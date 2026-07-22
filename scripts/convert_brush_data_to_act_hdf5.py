@@ -9,6 +9,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -69,8 +70,19 @@ def parse_args():
     return parser.parse_args()
 
 
+FRAME_NAME_RE = re.compile(r"^(\d+\.\d+)\.(jpg|jpeg|png)$", re.IGNORECASE)
+
+
 def parse_timestamp_from_path(path):
-    return float(path.stem)
+    """Parse timestamp from canonical frame names like 60624801622.000009.jpg.
+
+    Derived preview files such as *_400x320.jpg / *.mp4 are intentionally ignored
+    by list_timestamped_images() and should never reach this helper.
+    """
+    match = FRAME_NAME_RE.match(path.name)
+    if match is None:
+        raise ValueError(f"Not a canonical frame filename: {path.name}")
+    return float(match.group(1))
 
 
 def load_task_map(task_map_path):
@@ -112,7 +124,14 @@ def resolve_task_id(task_map, session, default_task_id, session_dir=None):
 
 
 def list_timestamped_images(directory):
-    paths = sorted(Path(directory).glob("*.jpg"))
+    # Only keep raw capture frames: <timestamp>.<index>.jpg
+    # Skip preview derivatives like *_400x320.jpg / *.png / *.mp4.
+    directory = Path(directory)
+    paths = sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file() and FRAME_NAME_RE.match(path.name)
+    )
     if not paths:
         raise FileNotFoundError(f"No jpg images found in {directory}")
     timestamps = np.array([parse_timestamp_from_path(path) for path in paths], dtype=np.float64)
