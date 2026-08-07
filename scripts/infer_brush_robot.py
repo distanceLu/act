@@ -202,6 +202,13 @@ class LiveRobotIO:
 
         self.node.create_subscription(TcpPos, args.pose_topic, self._on_pose, 10)
         self.node.create_subscription(Image, args.pool_topic, self._on_pool_image, qos_profile_sensor_data)
+        if "pool1" in camera_names:
+            self.node.create_subscription(
+                Image,
+                args.pool1_topic,
+                self._on_pool1_image,
+                qos_profile_sensor_data,
+            )
         self.node.create_subscription(Image, args.scan_topic, self._on_scan_image, qos_profile_sensor_data)
 
         self.move_client = self.node.create_client(Move, args.move_service)
@@ -213,6 +220,12 @@ class LiveRobotIO:
     def _on_pool_image(self, msg: Any) -> None:
         try:
             self.latest_images["pool"] = image_msg_to_rgb(msg)
+        except ValueError as exc:
+            self.node.get_logger().warning(str(exc), throttle_duration_sec=5.0)
+
+    def _on_pool1_image(self, msg: Any) -> None:
+        try:
+            self.latest_images["pool1"] = image_msg_to_rgb(msg)
         except ValueError as exc:
             self.node.get_logger().warning(str(exc), throttle_duration_sec=5.0)
 
@@ -493,22 +506,50 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
         # auto 或未显式指定离散时从 stats 覆盖
         args.action_type = detected_action_type
     if args.action_type == "discrete":
+        from policy import _normalize_bin_bound, _bounds_to_tensors
+        from utils import resolve_discrete_bin_bounds
+
+        if detected_action_type != "discrete":
+            raise RuntimeError(
+                f"请求离散推理，但 dataset_stats.pkl 中 action_type={detected_action_type!r}"
+            )
+        if stats.get("normalize_action", False) is True:
+            raise RuntimeError(
+                "离散权重要求 normalize_action=False。请用 RUN_BRUSH/03_train_discrete.sh 重训。"
+            )
         if getattr(args, "num_action_bins", 0) <= 1:
             args.num_action_bins = int(stats.get("num_action_bins", 256))
-        if not hasattr(args, "action_bin_min"):
-            args.action_bin_min = float(stats.get("action_bin_min", -3.0))
-        if not hasattr(args, "action_bin_max"):
-            args.action_bin_max = float(stats.get("action_bin_max", 3.0))
-        print(
-            f"离散权重: num_action_bins={args.num_action_bins}, "
-            f"action_bin_range=[{args.action_bin_min}, {args.action_bin_max}]"
+        lower, upper, bound_source = resolve_discrete_bin_bounds(
+            args.ckpt_dir,
+            stats,
+            cli_min=getattr(args, "action_bin_min", None),
+            cli_max=getattr(args, "action_bin_max", None),
+            require_csv=True,
         )
+        args.action_bin_min = _normalize_bin_bound(lower, "action_bin_min")
+        args.action_bin_max = _normalize_bin_bound(upper, "action_bin_max")
+        _bounds_to_tensors(args.action_bin_min, args.action_bin_max)
+        print(
+            f"离散权重(物理空间): num_action_bins={args.num_action_bins}, "
+            f"action_bin_range=[{args.action_bin_min}, {args.action_bin_max}], "
+            f"bin_source={bound_source}, "
+            f"normalize_action=False, "
+            f"decode={getattr(args, 'discrete_decode', 'argmax')}, "
+            f"temperature={getattr(args, 'discrete_temperature', 1.0)}"
+        )
+        print("action 不做反归一化：decode 输出即为物理 delta (m/rad)")
 
     policy_config = build_policy_config(args, camera_names, state_dim)
 
     policy = make_policy(args.policy_class, policy_config)
     policy.load_state_dict(raw_state_dict)
     policy.to(device)
+    # Centers come from ckpt; keep discretize bounds consistent with them
+    # (same as offline eval). Critical for per-dim bins.
+    if getattr(policy, "action_type", None) == "discrete":
+        from policy import sync_action_bin_bounds_from_centers
+
+        sync_action_bin_bounds_from_centers(policy)
     policy.eval()
 
     if args.policy_class == "ACT" and hasattr(policy, "diagnose_task_conditioning"):
@@ -520,6 +561,55 @@ def load_policy_and_stats(args: argparse.Namespace, device: torch.device) -> tup
         )
 
     return policy, {"stats": stats, "camera_names": camera_names, "state_dim": state_dim, "policy_config": policy_config}
+
+
+def wrap_angle(delta: np.ndarray) -> np.ndarray:
+    return (delta + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def resolve_action_mode(args: argparse.Namespace, task_config: dict[str, Any]) -> str:
+    mode = str(getattr(args, "action_mode", "auto") or "auto").lower()
+    if mode == "auto":
+        semantics = str(task_config.get("action_semantics", "") or "").lower()
+        mode = "delta" if "delta" in semantics else "absolute"
+    if mode not in ("absolute", "delta"):
+        raise ValueError(f"Unsupported action_mode: {mode}")
+    return mode
+
+
+def resolve_use_qpos(args: argparse.Namespace, stats: dict[str, Any]) -> bool:
+    """Decide whether network state input is real TCP/qpos or zeros.
+
+    Priority: explicit --no_qpos / --use_qpos > dataset_stats.pkl use_qpos > True (legacy).
+    """
+    if bool(getattr(args, "no_qpos", False)) and bool(getattr(args, "use_qpos", False)):
+        raise RuntimeError("--no_qpos 与 --use_qpos 不能同时设置")
+    if bool(getattr(args, "no_qpos", False)):
+        return False
+    if bool(getattr(args, "use_qpos", False)):
+        return True
+    if "use_qpos" in stats:
+        return bool(stats["use_qpos"])
+    if "no_qpos" in stats:
+        return not bool(stats["no_qpos"])
+    # Old checkpoints trained before this flag always used qpos.
+    return True
+
+
+def denorm_action_to_target(
+    action: np.ndarray,
+    current_pose: np.ndarray,
+    action_mean: np.ndarray,
+    action_std: np.ndarray,
+    action_mode: str,
+) -> np.ndarray:
+    denorm = action * action_std + action_mean
+    if action_mode == "absolute":
+        return denorm.astype(np.float32)
+    target = current_pose.astype(np.float64).copy()
+    target[:3] = current_pose[:3] + denorm[:3]
+    target[3:] = wrap_angle(current_pose[3:] + denorm[3:])
+    return target.astype(np.float32)
 
 
 def validate_target(current: np.ndarray, target: np.ndarray, args: argparse.Namespace) -> None:
@@ -543,12 +633,35 @@ def validate_target(current: np.ndarray, target: np.ndarray, args: argparse.Name
         )
 
 
-def _decode_discrete(a_hat: torch.Tensor, policy: torch.nn.Module) -> torch.Tensor:
+def _decode_discrete(
+    a_hat: torch.Tensor,
+    policy: torch.nn.Module,
+    mode: str = "argmax",
+    temperature: float = 1.0,
+) -> torch.Tensor:
     """将离散模型输出 logits [B, T, state_dim, bins] → 连续 action [B, T, state_dim]。"""
+    from policy import decode_discrete_bin_indices
+
     # a_hat shape: [B, T, state_dim, num_action_bins]
-    bin_idx = a_hat.argmax(dim=-1)  # [B, T, state_dim]
-    bin_centers = policy.action_bin_centers  # [num_action_bins]
-    return bin_centers[bin_idx]  # [B, T, state_dim]
+    bin_centers = policy.action_bin_centers  # [num_bins] or [state_dim, num_bins]
+    temp = float(temperature)
+    if not np.isfinite(temp) or temp <= 0:
+        raise ValueError(f"discrete_temperature 必须是有限正数，当前为 {temperature!r}")
+    logits = a_hat / temp
+    if mode == "argmax":
+        bin_idx = logits.argmax(dim=-1)
+        return decode_discrete_bin_indices(bin_centers, bin_idx)
+    if mode == "sample":
+        bin_idx = torch.distributions.Categorical(logits=logits).sample()
+        return decode_discrete_bin_indices(bin_centers, bin_idx)
+    if mode == "expectation":
+        # 对 bin 中心做 softmax 加权平均，平滑且可复现
+        probs = torch.softmax(logits, dim=-1)
+        if bin_centers.ndim == 1:
+            return (probs * bin_centers).sum(dim=-1)
+        # bin_centers: [state_dim, bins] -> broadcast on [B,T,state_dim,bins]
+        return (probs * bin_centers).sum(dim=-1)
+    raise ValueError(f"unsupported discrete_decode mode: {mode!r}")
 
 
 def infer_action(
@@ -570,7 +683,12 @@ def infer_action(
         raw = policy(qpos, image, task_id=task_id)
         # 离散权重推理时 raw shape: [B, T, state_dim, num_bins]；连续时: [B, T, state_dim]
         if is_discrete:
-            runtime["all_actions"] = _decode_discrete(raw, policy)
+            runtime["all_actions"] = _decode_discrete(
+                raw,
+                policy,
+                mode=getattr(args, "discrete_decode", "argmax"),
+                temperature=getattr(args, "discrete_temperature", 1.0),
+            )
         else:
             runtime["all_actions"] = raw
         runtime["last_forward_t"] = t
@@ -606,8 +724,11 @@ def run(args: argparse.Namespace) -> int:
 
     qpos_mean = np.asarray(stats["qpos_mean"], dtype=np.float32)
     qpos_std = np.asarray(stats["qpos_std"], dtype=np.float32)
-    action_mean = np.asarray(stats["action_mean"], dtype=np.float32)
-    action_std = np.asarray(stats["action_std"], dtype=np.float32)
+    from utils import resolve_action_denorm_stats
+
+    action_mean, action_std, normalize_action = resolve_action_denorm_stats(stats)
+    action_mode = resolve_action_mode(args, TASK_CONFIGS[args.task_name])
+    use_qpos = resolve_use_qpos(args, stats)
 
     if args.io_backend == "ros":
         node = LiveRobotIO(args, camera_names)
@@ -634,6 +755,12 @@ def run(args: argparse.Namespace) -> int:
         else:
             execute_mode = "真实执行" if args.execute else "dry-run"
         print(f"相机: {camera_names}; 执行模式: {execute_mode}")
+        print(f"action_mode={action_mode} (delta => target=current_pose+predicted_delta)")
+        print(f"use_qpos={int(use_qpos)} (0=网络状态输入全零，不喂 TCP)")
+        if args.action_type == "discrete":
+            print("discrete: 物理 bin + 无 action 反归一化")
+        else:
+            print(f"normalize_action={int(normalize_action)}")
 
         query_frequency = meta["policy_config"]["num_queries"]
         runtime: dict[str, Any] = {"query_frequency": query_frequency}
@@ -665,7 +792,10 @@ def run(args: argparse.Namespace) -> int:
                 node.trigger_scan_capture()
                 node.wait_for_observation(args.observation_timeout_sec)
                 current_pose = node.latest_pose.copy()
-                qpos_np = (current_pose - qpos_mean) / qpos_std
+                if use_qpos:
+                    qpos_np = (current_pose - qpos_mean) / qpos_std
+                else:
+                    qpos_np = np.zeros((state_dim,), dtype=np.float32)
                 qpos = torch.from_numpy(qpos_np).float().to(device).unsqueeze(0)
                 image = node.build_image_tensor(device)
 
@@ -675,7 +805,9 @@ def run(args: argparse.Namespace) -> int:
                     denorm_actions = all_actions * action_std + action_mean
                     print(f"[chunk @ step {t + 1:04d}] {summarize_chunk(denorm_actions)}")
                 action = raw_action.squeeze(0).detach().cpu().numpy()
-                target = action * action_std + action_mean
+                target = denorm_action_to_target(
+                    action, current_pose, action_mean, action_std, action_mode
+                )
                 target = apply_target_delta_gain(target, previous_target, args, runtime)
                 validate_target(previous_target, target, args)
 
@@ -706,6 +838,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task_name", default="brush_tool_pose_2026_06_15")
     parser.add_argument("--ckpt_dir", default=str(DEFAULT_CKPT_DIR))
     parser.add_argument("--ckpt_name", default="policy_best.ckpt")
+    parser.add_argument(
+        "--action_mode",
+        default="auto",
+        choices=["auto", "absolute", "delta"],
+        help="absolute=模型输出绝对 TCP；delta=输出增量并叠加到当前 TCP；auto 时读 task.action_semantics",
+    )
     parser.add_argument("--policy_class", default="ACT", choices=["ACT", "CNNMLP"])
     parser.add_argument("--device", default="cuda")
 
@@ -725,12 +863,39 @@ def parse_args() -> argparse.Namespace:
         help="动作类型；auto 时从 dataset_stats.pkl 自动检测（推荐）"
     )
     parser.add_argument("--num_action_bins", type=int, default=0, help="离散 bin 数；<=0 时从 dataset_stats.pkl 自动检测")
-    parser.add_argument("--action_bin_min", type=float, default=-3.0, help="离散 bin 最小值")
-    parser.add_argument("--action_bin_max", type=float, default=3.0, help="离散 bin 最大值")
+    parser.add_argument(
+        "--action_bin_min",
+        nargs="+",
+        type=float,
+        default=None,
+        help="离散 bin 最小值覆盖；默认优先读 {ckpt_dir}/action_bin_bounds.csv，"
+             "否则读 dataset_stats.pkl（新离散训练为物理单位 m/rad）",
+    )
+    parser.add_argument(
+        "--action_bin_max",
+        nargs="+",
+        type=float,
+        default=None,
+        help="离散 bin 最大值覆盖；默认优先读 {ckpt_dir}/action_bin_bounds.csv，"
+             "否则读 dataset_stats.pkl（新离散训练为物理单位 m/rad）",
+    )
+    parser.add_argument(
+        "--discrete_decode",
+        default="argmax",
+        choices=["argmax", "sample", "expectation"],
+        help="离散动作解码：argmax(默认/最稳)、sample(随机)、expectation(概率加权平均)",
+    )
+    parser.add_argument(
+        "--discrete_temperature",
+        type=float,
+        default=1.0,
+        help="离散解码温度；>0。sample/expectation 时越小越接近 argmax",
+    )
 
     parser.add_argument("--io_backend", default="ros", choices=["ros", "zmq"])
     parser.add_argument("--pose_topic", default="/tool_pos")
     parser.add_argument("--pool_topic", default="/pool_camera/image_raw")
+    parser.add_argument("--pool1_topic", default="/pool_camera1/image_raw")
     parser.add_argument("--scan_topic", default="/scan/image_raw")
     parser.add_argument("--capture_2d_service", default="/capture_2d")
     parser.add_argument("--observation_zmq", default="tcp://127.0.0.1:5554")
@@ -758,6 +923,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--record_targets_csv", default="", help="把每步 infer target 记录成 run-inspection 可读取的 CSV")
     parser.add_argument("--target_delta_gain", type=float, default=1.0, help="调试用：放大 target 相对第一步 target 的 xyz 偏移，不放大姿态")
     parser.add_argument("--max_amplified_step_m", type=float, default=0.01, help="target_delta_gain 后允许的相邻 target 最大 xyz 步长；<=0 表示不限制")
+    parser.add_argument(
+        "--no_qpos",
+        action="store_true",
+        help="不给网络喂 TCP/qpos（输入全零）。与 --use_qpos 互斥；都不设时跟随 dataset_stats.pkl 的 use_qpos（缺省视为 True）",
+    )
+    parser.add_argument(
+        "--use_qpos",
+        action="store_true",
+        help="强制给网络喂当前 TCP/qpos。与 --no_qpos 互斥",
+    )
     return parser.parse_args()
 
 

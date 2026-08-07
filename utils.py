@@ -8,7 +8,7 @@ import IPython
 e = IPython.embed
 
 class EpisodicDataset(torch.utils.data.Dataset):
-    def __init__(self, episode_ids, dataset_dir, camera_names, norm_stats, max_episode_len=None, action_offset=None):
+    def __init__(self, episode_ids, dataset_dir, camera_names, norm_stats, max_episode_len=None, action_offset=None, no_qpos=False):
         super(EpisodicDataset).__init__()
         self.episode_ids = episode_ids
         self.dataset_dir = dataset_dir
@@ -16,6 +16,7 @@ class EpisodicDataset(torch.utils.data.Dataset):
         self.norm_stats = norm_stats
         self.max_episode_len = max_episode_len
         self.action_offset = action_offset
+        self.no_qpos = bool(no_qpos)
         self.is_sim = None
         self.__getitem__(0) # initialize self.is_sim
 
@@ -40,7 +41,10 @@ class EpisodicDataset(torch.utils.data.Dataset):
                 start_ts = np.random.choice(episode_len)
             # get observation at start_ts only
             qpos = root['/observations/qpos'][start_ts]
-            qvel = root['/observations/qvel'][start_ts]
+            # qvel is unused by ACT training; tolerate datasets that omit it
+            # (e.g. command-delta packs that only store images + qpos + action).
+            if 'qvel' in root['/observations']:
+                _ = root['/observations/qvel'][start_ts]
             image_dict = dict()
             for cam_name in self.camera_names:
                 image_dict[cam_name] = root[f'/observations/images/{cam_name}'][start_ts]
@@ -76,15 +80,165 @@ class EpisodicDataset(torch.utils.data.Dataset):
 
         # normalize image and change dtype to float
         image_data = image_data / 255.0
-        action_data = (action_data - self.norm_stats["action_mean"]) / self.norm_stats["action_std"]
-        qpos_data = (qpos_data - self.norm_stats["qpos_mean"]) / self.norm_stats["qpos_std"]
+        # Discrete ACT uses physical actions + bin table; skip action normalization.
+        if self.norm_stats.get("normalize_action", True):
+            action_data = (action_data - self.norm_stats["action_mean"]) / self.norm_stats["action_std"]
+        if self.no_qpos:
+            # Keep ACT state_dim / Linear shape, but withhold TCP proprio from the network.
+            qpos_data = torch.zeros_like(qpos_data)
+        else:
+            qpos_data = (qpos_data - self.norm_stats["qpos_mean"]) / self.norm_stats["qpos_std"]
 
         task_id_data = torch.tensor(task_id, dtype=torch.long)
 
         return image_data, qpos_data, action_data, is_pad, task_id_data
 
 
-def get_norm_stats(dataset_dir, num_episodes):
+def compute_per_dim_action_bin_bounds(all_action_data, pad_frac=0.05, min_abs=1e-6):
+    """Per-dim physical bin bounds from raw actions: symmetric ±(abs_max * (1+pad)).
+
+    all_action_data: torch.Tensor [N, D]
+    Returns (lower_list, upper_list) length D.
+    """
+    if all_action_data.ndim != 2:
+        raise ValueError(f"expected [N, D] actions, got shape {tuple(all_action_data.shape)}")
+    amax = all_action_data.abs().amax(dim=0)
+    amax = torch.clamp(amax, min=float(min_abs))
+    scale = amax * (1.0 + float(pad_frac))
+    lower = (-scale).detach().cpu().tolist()
+    upper = scale.detach().cpu().tolist()
+    for i, (lo, hi) in enumerate(zip(lower, upper)):
+        if not (lo < hi):
+            raise ValueError(f"invalid bin bound at dim {i}: [{lo}, {hi}]")
+    return lower, upper
+
+
+def load_action_bin_table(path):
+    """Load 2x6 action bin bounds CSV (physical units for discrete ACT).
+
+    Expected format (comment lines starting with # ignored):
+        dx,dy,dz,drx,dry,drz
+        <min...>,...     # lower row
+        <max...>,...     # upper row
+    """
+    from pathlib import Path
+
+    table_path = Path(path)
+    if not table_path.is_file():
+        raise FileNotFoundError(f"action bin table not found: {table_path}")
+
+    rows = []
+    with table_path.open(encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            try:
+                values = [float(p) for p in parts]
+            except ValueError:
+                continue
+            if len(values) != 6:
+                raise ValueError(
+                    f"{table_path}: expected 6 columns per data row, got {len(values)} in: {line}"
+                )
+            rows.append(values)
+
+    if len(rows) != 2:
+        raise ValueError(
+            f"{table_path}: expected exactly 2 numeric rows (lower, upper), got {len(rows)}"
+        )
+    lower, upper = rows[0], rows[1]
+    for i, (lo, hi) in enumerate(zip(lower, upper)):
+        if lo >= hi:
+            raise ValueError(f"{table_path}: lower[{i}]={lo} must be < upper[{i}]={hi}")
+    return lower, upper
+
+
+def save_action_bin_table(path, lower, upper, source_note=""):
+    """Write 2x6 physical action bin bounds CSV (usually next to the checkpoint)."""
+    from pathlib import Path
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    note = source_note.strip()
+    lines = [
+        "# Discrete ACT physical action bin bounds (per-dim).",
+        "# Row1 = lower bound (action_bin_min), Row2 = upper bound (action_bin_max)",
+        "# Columns: dx, dy, dz, drx, dry, drz",
+        "# Units: raw action (meters for xyz, radians for rpy); no action normalization.",
+    ]
+    if note:
+        lines.append(f"# Source: {note}")
+    lines.append("dx,dy,dz,drx,dry,drz")
+    lines.append(",".join(f"{float(v):.10g}" for v in lower))
+    lines.append(",".join(f"{float(v):.10g}" for v in upper))
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(out_path)
+
+
+def resolve_action_denorm_stats(stats):
+    """Return (action_mean, action_std, normalize_action) for post-process.
+
+    Discrete ACT is physical-only: always identity denorm (mean=0, std=1).
+    Continuous ACT still uses dataset action_mean/std.
+    """
+    action_type = str(stats.get("action_type", "continuous"))
+    if action_type == "discrete":
+        if stats.get("normalize_action", False) is True:
+            raise RuntimeError(
+                "离散权重要求 normalize_action=False（物理 action 空间）。"
+                "请使用当前 RUN_BRUSH/03_train_discrete.sh 重新训练。"
+            )
+        ref = stats.get("action_bin_min", stats.get("action_mean", [0.0] * 6))
+        dim = int(np.asarray(ref, dtype=np.float64).reshape(-1).shape[0])
+        return (
+            np.zeros((dim,), dtype=np.float32),
+            np.ones((dim,), dtype=np.float32),
+            False,
+        )
+
+    action_mean = np.asarray(stats["action_mean"], dtype=np.float32)
+    action_std = np.asarray(stats["action_std"], dtype=np.float32)
+    return action_mean, action_std, True
+
+
+def resolve_discrete_bin_bounds(ckpt_dir, stats, cli_min=None, cli_max=None, require_csv=True):
+    """Resolve per-dim physical bin bounds for discrete ACT.
+
+    Priority:
+      1) explicit CLI min/max (both set)
+      2) {ckpt_dir}/action_bin_bounds.csv  (required by default)
+      3) stats action_bin_min/max only if require_csv=False
+    Returns (lower, upper, source_str).
+    """
+    from pathlib import Path
+
+    if cli_min is not None and cli_max is not None:
+        return cli_min, cli_max, "cli --action_bin_min/max"
+
+    ckpt_path = Path(ckpt_dir)
+    table_path = ckpt_path / "action_bin_bounds.csv"
+    if table_path.is_file():
+        lower, upper = load_action_bin_table(table_path)
+        return lower, upper, str(table_path)
+
+    if require_csv:
+        raise FileNotFoundError(
+            f"离散推理/评估需要物理范围表: {table_path}\n"
+            f"请用 RUN_BRUSH/03_train_discrete.sh 训练（会自动写入该文件）。"
+        )
+
+    if "action_bin_min" in stats and "action_bin_max" in stats:
+        return stats["action_bin_min"], stats["action_bin_max"], str(ckpt_path / "dataset_stats.pkl")
+
+    raise FileNotFoundError(
+        f"No discrete bin bounds under {ckpt_path} "
+        f"(need action_bin_bounds.csv or action_bin_min/max in dataset_stats.pkl)"
+    )
+
+
+def get_norm_stats(dataset_dir, num_episodes, action_bin_pad_frac=0.05):
     all_qpos_data = []
     all_action_data = []
     episode_lens = []
@@ -99,7 +253,7 @@ def get_norm_stats(dataset_dir, num_episodes):
     all_qpos_data = torch.cat(all_qpos_data, dim=0)
     all_action_data = torch.cat(all_action_data, dim=0)
 
-    # normalize action data
+    # normalize action data (used by continuous ACT; discrete may ignore via normalize_action=False)
     action_mean = all_action_data.mean(dim=0, keepdim=True)
     action_std = all_action_data.std(dim=0, keepdim=True, unbiased=False)
     action_std = torch.clip(action_std, 1e-2, np.inf) # clipping
@@ -109,14 +263,21 @@ def get_norm_stats(dataset_dir, num_episodes):
     qpos_std = all_qpos_data.std(dim=0, keepdim=True, unbiased=False)
     qpos_std = torch.clip(qpos_std, 1e-2, np.inf) # clipping
 
+    # Physical per-dim bin bounds for discrete ACT (same timing as mean/std).
+    action_bin_min, action_bin_max = compute_per_dim_action_bin_bounds(
+        all_action_data, pad_frac=action_bin_pad_frac
+    )
+
     stats = {"action_mean": action_mean.numpy().squeeze(), "action_std": action_std.numpy().squeeze(),
              "qpos_mean": qpos_mean.numpy().squeeze(), "qpos_std": qpos_std.numpy().squeeze(),
+             "action_bin_min": action_bin_min, "action_bin_max": action_bin_max,
+             "action_bin_pad_frac": float(action_bin_pad_frac),
              "example_qpos": qpos, "episode_lens": episode_lens, "max_episode_len": max(episode_lens)}
 
     return stats
 
 
-def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val, max_episode_len=None, action_offset=None):
+def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val, max_episode_len=None, action_offset=None, no_qpos=False, normalize_action=True):
     print(f'\nData from: {dataset_dir}\n')
     # obtain train test split
     train_ratio = 0.8
@@ -124,14 +285,19 @@ def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_s
     train_indices = shuffled_indices[:int(train_ratio * num_episodes)]
     val_indices = shuffled_indices[int(train_ratio * num_episodes):]
 
-    # obtain normalization stats for qpos and action
+    # obtain normalization stats for qpos and action (+ physical bin bounds)
     norm_stats = get_norm_stats(dataset_dir, num_episodes)
+    norm_stats["normalize_action"] = bool(normalize_action)
     if max_episode_len is None:
         max_episode_len = norm_stats["max_episode_len"]
+    if no_qpos:
+        print('no_qpos=1: network state input will be zeros (TCP proprio withheld)')
+    if not normalize_action:
+        print('normalize_action=0: dataset returns raw physical actions (discrete bin space)')
 
     # construct dataset and dataloader
-    train_dataset = EpisodicDataset(train_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset)
-    val_dataset = EpisodicDataset(val_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset)
+    train_dataset = EpisodicDataset(train_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset, no_qpos=no_qpos)
+    val_dataset = EpisodicDataset(val_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset, no_qpos=no_qpos)
     train_dataloader = DataLoader(train_dataset, batch_size=batch_size_train, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size_val, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
 

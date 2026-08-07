@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # 权重软链接在 scripts/__pycache__/，真实 checkpoint 在外置硬盘
 CKPT_DIR="${BRUSH_CKPT_DIR:-${SCRIPT_DIR}/__pycache__/brush_policy_3cam}"
+TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_06_15}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
@@ -58,8 +59,9 @@ if [ "${PAPER_ARUCO_COLLECT}" != "0" ]; then
 fi
 
 python3 scripts/infer_brush_robot.py \
-  --task_name brush_tool_pose_2026_06_15 \
+  --task_name "${TASK_NAME}" \
   --ckpt_dir "${CKPT_DIR}" \
+  --ckpt_name "${BRUSH_CKPT_NAME:-policy_best.ckpt}" \
   --policy_class ACT \
   --kl_weight "${INFER_KL_WEIGHT:-10}" \
   --hidden_dim 512 \

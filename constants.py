@@ -4,6 +4,25 @@ import pathlib
 DATA_DIR = '<put your data dir here>'
 BRUSH_2026_07_21_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect/2026-07-21")
 BRUSH_2026_07_21_HDF5_DIR = ("/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-07-21_task")
+BRUSH_2026_07_24_27_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_07_24_27_HDF5_DIR = (
+    "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-07-24_27_dualpool_task"
+)
+BRUSH_2026_08_03_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_03_HDF5_DIR = (
+    "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-03_dualpool_task"
+)
+BRUSH_2026_08_04_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_04_HDF5_DIR = (
+    "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-04_dualpool_task"
+)
+BRUSH_2026_08_05_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_05_HDF5_DIR = (
+    "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_task"
+)
+BRUSH_2026_08_05_CMD_DELTA_HDF5_DIR = (
+    "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_cmd_delta"
+)
 BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
 BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_46'
 DRAW_TRIANGLE_RAW_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/draw_triangle_raw/DrawTriangle-v1/motionplanning'
@@ -40,6 +59,69 @@ TASK_CONFIGS = {
         'action_offset': 0,
         'real_robot_eval': False,
         'num_tasks': 16,
+    },
+    # Dual melt-pool (+ scan_2d + paper): 2026-07-24/15-41-54 .. 2026-07-27/10-29-50
+    'brush_tool_pose_2026_07_24_27_dualpool': {
+        'dataset_dir': BRUSH_2026_07_24_27_HDF5_DIR,
+        'raw_dataset_dir': BRUSH_2026_07_24_27_RAW_DIR,
+        'num_episodes': count_contiguous_episodes(BRUSH_2026_07_24_27_HDF5_DIR, 21),
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'pool1', 'scan_2d', 'paper_aruco'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+        'num_tasks': 16,
+    },
+    # Dual melt-pool: 2026-08-03/15-22-27 .. 2026-08-03/17-49-49
+    'brush_tool_pose_2026_08_03_dualpool': {
+        'dataset_dir': BRUSH_2026_08_03_HDF5_DIR,
+        'raw_dataset_dir': BRUSH_2026_08_03_RAW_DIR,
+        'num_episodes': count_contiguous_episodes(BRUSH_2026_08_03_HDF5_DIR, 26),
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'pool1', 'scan_2d', 'paper_aruco'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+        'num_tasks': 16,
+    },
+    # Dual melt-pool: 2026-08-04/15-28-14 .. 2026-08-04/15-52-41
+    'brush_tool_pose_2026_08_04_dualpool': {
+        'dataset_dir': BRUSH_2026_08_04_HDF5_DIR,
+        'raw_dataset_dir': BRUSH_2026_08_04_RAW_DIR,
+        'num_episodes': count_contiguous_episodes(BRUSH_2026_08_04_HDF5_DIR, 10),
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'pool1', 'scan_2d', 'paper_aruco'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+        'num_tasks': 1,
+    },
+    # Dual melt-pool + command_state recorded: 2026-08-05/14-09-53 .. 2026-08-05/14-40-19
+    # Minimal path still uses tool_pose -> next_tcp_pose (same as 08-04).
+    'brush_tool_pose_2026_08_05_dualpool': {
+        'dataset_dir': BRUSH_2026_08_05_HDF5_DIR,
+        'raw_dataset_dir': BRUSH_2026_08_05_RAW_DIR,
+        'num_episodes': count_contiguous_episodes(BRUSH_2026_08_05_HDF5_DIR, 28),
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'pool1', 'scan_2d', 'paper_aruco'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+        'num_tasks': 1,
+    },
+    # Command-delta supervision from robot_command_state.csv:
+    # action[t] = command_tcp[t+1] - actual_tcp[t], images + delta (+ qpos=actual for ACT state).
+    'brush_tool_pose_2026_08_05_dualpool_cmd_delta': {
+        'dataset_dir': BRUSH_2026_08_05_CMD_DELTA_HDF5_DIR,
+        'raw_dataset_dir': BRUSH_2026_08_05_RAW_DIR,
+        'num_episodes': count_contiguous_episodes(BRUSH_2026_08_05_CMD_DELTA_HDF5_DIR, 28),
+        'episode_len': None,
+        'state_dim': 6,
+        'camera_names': ['pool', 'pool1', 'scan_2d', 'paper_aruco'],
+        'action_offset': 0,
+        'real_robot_eval': False,
+        'num_tasks': 1,
+        'action_semantics': 'command_tcp_delta_from_actual',
     },
     'draw_triangle_motionplanning': {
         'dataset_dir': DRAW_TRIANGLE_HDF5_DATA_DIR,

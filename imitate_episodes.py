@@ -4,6 +4,7 @@ import os
 import pickle
 import argparse
 import matplotlib.pyplot as plt
+from torch.utils.tensorboard import SummaryWriter
 from copy import deepcopy
 from tqdm import tqdm
 from einops import rearrange
@@ -13,6 +14,7 @@ from constants import PUPPET_GRIPPER_JOINT_OPEN
 from utils import load_data # data functions
 from utils import sample_box_pose, sample_insertion_pose # robot functions
 from utils import compute_dict_mean, set_seed, detach_dict # helper functions
+from utils import load_action_bin_table, save_action_bin_table
 from policy import ACTPolicy, CNNMLPPolicy
 from visualize_episodes import save_videos
 
@@ -20,6 +22,7 @@ from sim_env import BOX_POSE
 
 import IPython
 e = IPython.embed
+
 
 def main(args):
     set_seed(1)
@@ -33,11 +36,16 @@ def main(args):
     batch_size_val = args['batch_size']
     num_epochs = args['num_epochs']
     action_type = args.get('action_type', 'continuous')
+    table_override = None
     if action_type == 'discrete':
         if args['num_action_bins'] <= 1:
             raise ValueError('--num_action_bins must be > 1 when --action_type discrete')
-        if args['action_bin_min'] >= args['action_bin_max']:
-            raise ValueError('--action_bin_min must be < --action_bin_max')
+        table_path = args.get('action_bin_table')
+        if table_path:
+            table_override = load_action_bin_table(table_path)
+            print(f'Loaded action bin table override: {table_path}')
+            print(f'  lower={table_override[0]}')
+            print(f'  upper={table_override[1]}')
 
     # get task parameters
     is_sim = task_name[:4] == 'sim_'
@@ -83,10 +91,9 @@ def main(args):
                          'action_type': action_type,
                          }
         if action_type == 'discrete':
+            # Bounds filled after load_data (data-driven physical table by default).
             policy_config.update({
                 'num_action_bins': args['num_action_bins'],
-                'action_bin_min': args['action_bin_min'],
-                'action_bin_max': args['action_bin_max'],
             })
     elif policy_class == 'CNNMLP':
         policy_config = {'lr': args['lr'], 'lr_backbone': lr_backbone, 'backbone' : backbone, 'num_queries': 1,
@@ -117,6 +124,27 @@ def main(args):
     if is_eval:
         if config['real_robot'] and not config['real_robot_eval']:
             raise NotImplementedError(f"Offline task '{task_name}' does not support --eval without a real robot env.")
+        # Eval loads physical bin bounds from ckpt (CSV required).
+        if action_type == 'discrete':
+            from policy import _normalize_bin_bound, _bounds_to_tensors
+            from utils import resolve_discrete_bin_bounds
+            stats_path = os.path.join(ckpt_dir, 'dataset_stats.pkl')
+            with open(stats_path, 'rb') as f:
+                eval_stats = pickle.load(f)
+            if eval_stats.get('action_type') != 'discrete':
+                raise RuntimeError(f"eval stats action_type={eval_stats.get('action_type')!r}")
+            if eval_stats.get('normalize_action', False) is True:
+                raise RuntimeError('离散 eval 要求 normalize_action=False')
+            lower, upper, _ = resolve_discrete_bin_bounds(ckpt_dir, eval_stats, require_csv=True)
+            args['action_bin_min'] = _normalize_bin_bound(lower, 'action_bin_min')
+            args['action_bin_max'] = _normalize_bin_bound(upper, 'action_bin_max')
+            _bounds_to_tensors(args['action_bin_min'], args['action_bin_max'])
+            policy_config['action_bin_min'] = args['action_bin_min']
+            policy_config['action_bin_max'] = args['action_bin_max']
+            policy_config['num_action_bins'] = int(
+                eval_stats.get('num_action_bins', args['num_action_bins'])
+            )
+            config['policy_config'] = policy_config
         ckpt_names = [f'policy_best.ckpt']
         results = []
         for ckpt_name in ckpt_names:
@@ -128,6 +156,9 @@ def main(args):
         print()
         exit()
 
+    no_qpos = bool(args.get('no_qpos', False))
+    # Discrete ACT: no action normalization; bins live in physical space.
+    normalize_action = action_type != 'discrete'
     train_dataloader, val_dataloader, stats, _ = load_data(
         dataset_dir,
         num_episodes,
@@ -136,6 +167,8 @@ def main(args):
         batch_size_val,
         max_episode_len=max_episode_len,
         action_offset=action_offset,
+        no_qpos=no_qpos,
+        normalize_action=normalize_action,
     )
     effective_max_episode_len = max_episode_len or stats['max_episode_len']
     if policy_class == 'ACT':
@@ -146,14 +179,60 @@ def main(args):
     if config['episode_len'] is None:
         config['episode_len'] = stats['max_episode_len']
     stats['action_type'] = config['action_type']
+    stats['use_qpos'] = not no_qpos
+    stats['no_qpos'] = no_qpos
+
+    if not os.path.isdir(ckpt_dir):
+        os.makedirs(ckpt_dir)
+
     if config['action_type'] == 'discrete':
+        from policy import _normalize_bin_bound, _bounds_to_tensors
+
+        if table_override is not None:
+            lower, upper = table_override
+            bound_source = f"override table {args.get('action_bin_table')}"
+        else:
+            lower = stats['action_bin_min']
+            upper = stats['action_bin_max']
+            pad = stats.get('action_bin_pad_frac', 0.05)
+            bound_source = (
+                f"dataset abs-max*(1+{pad}) over {num_episodes} episodes in {dataset_dir}"
+            )
+        args['action_bin_min'] = _normalize_bin_bound(lower, 'action_bin_min')
+        args['action_bin_max'] = _normalize_bin_bound(upper, 'action_bin_max')
+        _bounds_to_tensors(args['action_bin_min'], args['action_bin_max'])
+        policy_config['action_bin_min'] = args['action_bin_min']
+        policy_config['action_bin_max'] = args['action_bin_max']
+        policy_config['num_action_bins'] = args['num_action_bins']
+        config['policy_config'] = policy_config
+
         stats['num_action_bins'] = args['num_action_bins']
         stats['action_bin_min'] = args['action_bin_min']
         stats['action_bin_max'] = args['action_bin_max']
+        stats['normalize_action'] = False
+        # Discrete: action space is physical. Keep dataset moments only for diagnostics.
+        stats['action_data_mean'] = np.asarray(stats['action_mean'], dtype=np.float64)
+        stats['action_data_std'] = np.asarray(stats['action_std'], dtype=np.float64)
+        # Inference post_process must be identity.
+        stats['action_mean'] = np.zeros_like(stats['action_data_mean'], dtype=np.float64)
+        stats['action_std'] = np.ones_like(stats['action_data_std'], dtype=np.float64)
+        if args.get('action_bin_table'):
+            stats['action_bin_table_override'] = args['action_bin_table']
+        stats['action_bin_bound_source'] = bound_source
+
+        table_out = os.path.join(ckpt_dir, 'action_bin_bounds.csv')
+        save_action_bin_table(
+            table_out, args['action_bin_min'], args['action_bin_max'], source_note=bound_source
+        )
+        stats['action_bin_table'] = table_out
+        print('=== Discrete ACT: physical bins, NO action normalization ===')
+        print(f'  source={bound_source}')
+        print(f'  lower={args["action_bin_min"]}')
+        print(f'  upper={args["action_bin_max"]}')
+        print(f'  wrote={table_out}')
+        print(f'  normalize_action=False (dataset returns raw m/rad deltas)')
 
     # save dataset stats
-    if not os.path.isdir(ckpt_dir):
-        os.makedirs(ckpt_dir)
     stats_path = os.path.join(ckpt_dir, f'dataset_stats.pkl')
     with open(stats_path, 'wb') as f:
         pickle.dump(stats, f)
@@ -165,7 +244,6 @@ def main(args):
     ckpt_path = os.path.join(ckpt_dir, f'policy_best.ckpt')
     torch.save(best_state_dict, ckpt_path)
     print(f'Best ckpt, val loss {min_val_loss:.6f} @ epoch{best_epoch}')
-
 
 def make_policy(policy_class, policy_config):
     if policy_class == 'ACT':
@@ -226,8 +304,12 @@ def eval_bc(config, ckpt_name, save_episode=True):
     with open(stats_path, 'rb') as f:
         stats = pickle.load(f)
 
+    from utils import resolve_action_denorm_stats
+    action_mean, action_std, normalize_action = resolve_action_denorm_stats(stats)
     pre_process = lambda s_qpos: (s_qpos - stats['qpos_mean']) / stats['qpos_std']
-    post_process = lambda a: a * stats['action_std'] + stats['action_mean']
+    post_process = lambda a: a * action_std + action_mean
+    if not normalize_action:
+        print('eval_bc: normalize_action=0, post_process is identity (physical actions)')
 
     # load environment
     if real_robot:
@@ -385,6 +467,7 @@ def train_bc(train_dataloader, val_dataloader, config):
     policy = make_policy(policy_class, policy_config)
     policy.cuda()
     optimizer = make_optimizer(policy_class, policy)
+    writer = SummaryWriter(log_dir=os.path.join(ckpt_dir, 'tensorboard'))
 
     train_history = []
     validation_history = []
@@ -410,7 +493,9 @@ def train_bc(train_dataloader, val_dataloader, config):
         summary_string = ''
         for k, v in epoch_summary.items():
             summary_string += f'{k}: {v.item():.3f} '
+            writer.add_scalar(f'val/{k}', v.item(), epoch)
         print(summary_string)
+        writer.add_scalar('val/best_loss', min_val_loss, epoch)
 
         # training
         policy.train()
@@ -429,7 +514,9 @@ def train_bc(train_dataloader, val_dataloader, config):
         summary_string = ''
         for k, v in epoch_summary.items():
             summary_string += f'{k}: {v.item():.3f} '
+            writer.add_scalar(f'train/{k}', v.item(), epoch)
         print(summary_string)
+        writer.flush()
 
         if save_every > 0 and epoch > 0 and epoch % save_every == 0:
             ckpt_path = os.path.join(ckpt_dir, f'policy_epoch_{epoch}_seed_{seed}.ckpt')
@@ -446,6 +533,7 @@ def train_bc(train_dataloader, val_dataloader, config):
 
     # save training curves
     plot_history(train_history, validation_history, num_epochs, ckpt_dir, seed)
+    writer.close()
 
     return best_ckpt_info
 
@@ -493,9 +581,24 @@ if __name__ == '__main__':
                         choices=['continuous', 'discrete'])
     parser.add_argument('--num_action_bins', action='store', type=int, default=0,
                         help='Number of bins per action dimension for discrete ACT.')
-    parser.add_argument('--action_bin_min', action='store', type=float, default=-3.0,
-                        help='Minimum normalized action value covered by discrete bins.')
-    parser.add_argument('--action_bin_max', action='store', type=float, default=3.0,
-                        help='Maximum normalized action value covered by discrete bins.')
-    
+    parser.add_argument(
+        '--action_bin_table',
+        action='store',
+        type=str,
+        default=None,
+        help='Optional physical (m/rad) CSV override: 2 rows x 6 dims. '
+             'Default: auto from dataset abs-max*(1+pad), written to '
+             '{ckpt_dir}/action_bin_bounds.csv. Discrete never normalizes actions.',
+    )
+    parser.add_argument('--action_bin_min', nargs='+', type=float, default=None,
+                        help='Unused for discrete auto path; prefer --action_bin_table or auto.')
+    parser.add_argument('--action_bin_max', nargs='+', type=float, default=None,
+                        help='Unused for discrete auto path; prefer --action_bin_table or auto.')
+    parser.add_argument(
+        '--no_qpos',
+        action='store_true',
+        help='Withhold robot TCP/qpos from the network (feed zeros). '
+             'Still keeps state_dim for ACT architecture. Written to dataset_stats.pkl as use_qpos=False.',
+    )
+
     main(vars(parser.parse_args()))

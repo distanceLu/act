@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# 2026-08-05 command-delta 离散 ACT 推理（仅新方案，不兼容旧归一化权重）。
+# 要求 ckpt_dir 同时具备:
+#   - dataset_stats.pkl   (action_type=discrete, normalize_action=False)
+#   - action_bin_bounds.csv  (物理 m/rad 按维范围表)
+# decode 输出直接当物理 delta 使用，不做 action 反归一化。
+set -euo pipefail
+
+MODE="${1:-dry-run}"
+ROOT="/home/shugen/yanjie"
+LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_4cam_2026_07_24_27_dualpool_discrete_b1.sh"
+
+# ======================== 可直接修改的推理参数 ========================
+export SESSION="brush_infer_4cam_20260805_cmd_delta_perdim"
+# 必须指向 03_train_discrete.sh 新训出的目录
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1_perdim}"
+export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_best.ckpt}"
+export BRUSH_TASK_NAME="brush_tool_pose_2026_08_05_dualpool_cmd_delta"
+export INFER_TASK_ID="0"
+export INFER_ACTION_TYPE="discrete"
+
+export INFER_CAMERA_NAMES="pool pool1 scan_2d paper_aruco"
+export INFER_CHUNK_SIZE="50"
+export INFER_MAX_TIMESTEPS="150"
+export INFER_SLEEP_SEC="0.18"
+export INFER_DEVICE="cuda"
+
+export INFER_DISCRETE_DECODE="sample"    # argmax | expectation | sample
+export INFER_DISCRETE_TEMPERATURE="1.0"
+export INFER_TARGET_DELTA_GAIN="1"
+export INFER_MAX_AMPLIFIED_STEP="0.01"
+export INFER_OBSERVATION_TIMEOUT_SEC="60"
+# 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP。须与训练一致。
+export USE_QPOS="${USE_QPOS:-0}"
+
+export SAFETY_MAX_STEP_M="0.25"
+export ROS_DOMAIN_ID="9"
+export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-index0"
+export PAPER_CAMERA_HZ="20.0"
+export PAPER_CAMERA_ZOOM="2.25"
+export INFER_RECORD_IMAGES="1"
+export INFER_RECORD_CSV="/tmp/infer_4cam_20260805_cmd_delta_perdim.csv"
+
+export INFER_AUTO_START="1"
+# ====================================================================
+
+case "${MODE}" in
+  dry-run|run|attach|kill) ;;
+  *)
+    echo "用法: $0 dry-run|run|attach|kill" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${MODE}" == "dry-run" || "${MODE}" == "run" ]]; then
+  if tmux has-session -t welding_collect 2>/dev/null; then
+    echo "拒绝启动：welding_collect 仍在运行，会占用熔池、3D 和纸面相机。" >&2
+    echo "请先正常结束并停止采集会话，再重新运行本脚本。" >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}" ]]; then
+  if [[ "${BRUSH_CKPT_NAME}" == "policy_best.ckpt" ]]; then
+    latest_epoch="$(ls -1 "${BRUSH_CKPT_DIR}"/policy_epoch_*_seed_0.ckpt 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${latest_epoch}" ]]; then
+      export BRUSH_CKPT_NAME="$(basename "${latest_epoch}")"
+      echo "policy_best 尚未生成，改用 ${BRUSH_CKPT_NAME}"
+    else
+      echo "找不到权重：${BRUSH_CKPT_DIR}/policy_best.ckpt，且无 policy_epoch_*_seed_0.ckpt" >&2
+      exit 1
+    fi
+  else
+    echo "找不到权重：${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}" >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "${BRUSH_CKPT_DIR}/dataset_stats.pkl" ]]; then
+  echo "缺少 ${BRUSH_CKPT_DIR}/dataset_stats.pkl" >&2
+  exit 1
+fi
+if [[ ! -f "${BRUSH_CKPT_DIR}/action_bin_bounds.csv" ]]; then
+  echo "缺少物理范围表 ${BRUSH_CKPT_DIR}/action_bin_bounds.csv" >&2
+  echo "请先用 RUN_BRUSH/03_train_discrete.sh 训练（不兼容旧归一化离散权重）。" >&2
+  exit 1
+fi
+
+# 校验 stats：必须是离散 + 无 action 归一化
+python3 - <<PY
+import pickle, sys
+from pathlib import Path
+p = Path("${BRUSH_CKPT_DIR}") / "dataset_stats.pkl"
+stats = pickle.load(p.open("rb"))
+ok = True
+if stats.get("action_type") != "discrete":
+    print(f"ERROR: action_type={stats.get('action_type')!r}，需要 discrete", file=sys.stderr)
+    ok = False
+if stats.get("normalize_action", False) is True:
+    print("ERROR: normalize_action=True，旧归一化权重不受支持", file=sys.stderr)
+    ok = False
+if not ok:
+    sys.exit(1)
+print(f"stats ok: action_type=discrete normalize_action=False bins={stats.get('num_action_bins')}")
+print(f"bin table: ${BRUSH_CKPT_DIR}/action_bin_bounds.csv")
+PY
+
+echo "=== 离散 ACT 推理：物理范围表 + 无 action 反归一化 ==="
+echo "mode=${MODE}"
+echo "checkpoint=${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}"
+echo "task=${BRUSH_TASK_NAME}, task_id=${INFER_TASK_ID}"
+echo "decode=${INFER_DISCRETE_DECODE}, temperature=${INFER_DISCRETE_TEMPERATURE}"
+echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP)"
+echo "action_mode=delta: target = current_pose + predicted_physical_delta"
+echo "无需网页输入：约 12 秒后自动开始推理"
+
+exec "${LAUNCHER}" "${MODE}"

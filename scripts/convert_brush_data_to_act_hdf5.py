@@ -30,6 +30,10 @@ CAMERA_CONFIGS = {
         "raw_dir": "camera_pool",
         "size": (320, 256),  # width, height
     },
+    "pool1": {
+        "raw_dir": "camera_pool1",
+        "size": (320, 256),  # second melt-pool camera
+    },
     "scan_2d": {
         "raw_dir": "camera_3d_2d",
         "size": (320, 256),  # width, height; must match pool for the current ACT image tensor
@@ -57,6 +61,16 @@ def parse_args():
         type=int,
         default=0,
         help="task_id assigned to sessions absent from --task_map (default 0)",
+    )
+    parser.add_argument(
+        "--session_start",
+        default=None,
+        help="Inclusive start session key 'YYYY-MM-DD/HH-MM-SS' when --raw_dir is a multi-day data_collect root",
+    )
+    parser.add_argument(
+        "--session_end",
+        default=None,
+        help="Inclusive end session key 'YYYY-MM-DD/HH-MM-SS' when --raw_dir is a multi-day data_collect root",
     )
     parser.add_argument(
         "--start_episode",
@@ -205,7 +219,8 @@ def max_or_zero(values):
 
 def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_timestamps, scan_paths,
                        pose_timestamps, poses, timestamp_scale, compression,
-                       paper_timestamps=None, paper_paths=None, task_id=0):
+                       paper_timestamps=None, paper_paths=None,
+                       pool1_timestamps=None, pool1_paths=None, task_id=0):
     pose_indices = nearest_indices(pose_timestamps, pool_timestamps)
     scan_indices = nearest_indices(scan_timestamps, pool_timestamps)
     paper_indices = None
@@ -215,6 +230,14 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         paper_indices = nearest_indices(paper_timestamps, pool_timestamps)
         paper_dt = np.abs(paper_timestamps[paper_indices] - pool_timestamps) * timestamp_scale
         paper_repeats = len(paper_indices) - len(np.unique(paper_indices))
+
+    pool1_indices = None
+    pool1_dt = np.asarray([], dtype=np.float64)
+    pool1_repeats = 0
+    if pool1_timestamps is not None and pool1_paths is not None and len(pool1_paths) > 0:
+        pool1_indices = nearest_indices(pool1_timestamps, pool_timestamps)
+        pool1_dt = np.abs(pool1_timestamps[pool1_indices] - pool_timestamps) * timestamp_scale
+        pool1_repeats = len(pool1_indices) - len(np.unique(pool1_indices))
 
     qpos = poses[pose_indices].astype(np.float32)
     qvel = compute_qvel(pool_timestamps, qpos, timestamp_scale)
@@ -237,6 +260,9 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         root.attrs["pool_to_tool_pose_max_dt_sec"] = max_or_zero(pose_dt)
         root.attrs["pool_to_scan_2d_max_dt_sec"] = max_or_zero(scan_dt)
         root.attrs["scan_2d_repeat_count"] = int(scan_repeats)
+        if pool1_indices is not None:
+            root.attrs["pool_to_pool1_max_dt_sec"] = max_or_zero(pool1_dt)
+            root.attrs["pool1_repeat_count"] = int(pool1_repeats)
         if paper_indices is not None:
             root.attrs["pool_to_paper_aruco_max_dt_sec"] = max_or_zero(paper_dt)
             root.attrs["paper_aruco_repeat_count"] = int(paper_repeats)
@@ -263,6 +289,16 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
             chunks=(1, scan_h, scan_w, 3),
             compression=image_compression,
         )
+        pool1_ds = None
+        if pool1_indices is not None:
+            pool1_h, pool1_w = CAMERA_CONFIGS["pool1"]["size"][1], CAMERA_CONFIGS["pool1"]["size"][0]
+            pool1_ds = images.create_dataset(
+                "pool1",
+                (len(pool_paths), pool1_h, pool1_w, 3),
+                dtype="uint8",
+                chunks=(1, pool1_h, pool1_w, 3),
+                compression=image_compression,
+            )
         paper_ds = None
         if paper_indices is not None:
             paper_h, paper_w = CAMERA_CONFIGS["paper_aruco"]["size"][1], CAMERA_CONFIGS["paper_aruco"]["size"][0]
@@ -277,6 +313,11 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         for idx, pool_path in enumerate(pool_paths):
             pool_ds[idx] = read_resize_rgb(pool_path, CAMERA_CONFIGS["pool"]["size"])
             scan_ds[idx] = read_resize_rgb(scan_paths[scan_indices[idx]], CAMERA_CONFIGS["scan_2d"]["size"])
+            if pool1_indices is not None and pool1_ds is not None:
+                pool1_ds[idx] = read_resize_rgb(
+                    pool1_paths[pool1_indices[idx]],
+                    CAMERA_CONFIGS["pool1"]["size"],
+                )
             if paper_indices is not None and paper_ds is not None:
                 paper_ds[idx] = read_resize_rgb(
                     paper_paths[paper_indices[idx]],
@@ -292,6 +333,14 @@ def write_episode_hdf5(out_path, session, pool_timestamps, pool_paths, scan_time
         "scan_2d_repeat_count": int(scan_repeats),
         "unique_scan_2d_frames": int(len(np.unique(scan_indices))),
     }
+    if pool1_indices is not None:
+        result.update({
+            "pool1_jpg": len(pool1_paths),
+            "pool_to_pool1_max_dt_sec": max_or_zero(pool1_dt),
+            "pool_to_pool1_mean_dt_sec": float(pool1_dt.mean()) if len(pool1_dt) else 0.0,
+            "pool1_repeat_count": int(pool1_repeats),
+            "unique_pool1_frames": int(len(np.unique(pool1_indices))),
+        })
     if paper_indices is not None:
         result.update({
             "paper_aruco_jpg": len(paper_paths),
@@ -312,6 +361,16 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
     pool_timestamps, pool_paths = list_timestamped_images(session_dir / CAMERA_CONFIGS["pool"]["raw_dir"])
     scan_timestamps, scan_paths = list_timestamped_images(session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"])
     pose_timestamps, poses, header_count, bad_rows = read_tool_pose_csv(session_dir / "robot_state" / "tool_pose.csv")
+
+    pool1_dir = session_dir / CAMERA_CONFIGS["pool1"]["raw_dir"]
+    pool1_timestamps = None
+    pool1_paths = None
+    if pool1_dir.is_dir():
+        try:
+            pool1_timestamps, pool1_paths = list_timestamped_images(pool1_dir)
+        except FileNotFoundError:
+            pool1_timestamps = None
+            pool1_paths = None
 
     paper_dir = session_dir / CAMERA_CONFIGS["paper_aruco"]["raw_dir"]
     paper_timestamps = None
@@ -336,6 +395,8 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         compression,
         paper_timestamps=paper_timestamps,
         paper_paths=paper_paths,
+        pool1_timestamps=pool1_timestamps,
+        pool1_paths=pool1_paths,
         task_id=task_id,
     )
     quality.update({
@@ -344,6 +405,7 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         "status": "success",
         "task_id": int(task_id),
         "pool_jpg": len(pool_paths),
+        "pool1_jpg": len(pool1_paths) if pool1_paths is not None else 0,
         "scan_2d_jpg": len(scan_paths),
         "paper_aruco_jpg": len(paper_paths) if paper_paths is not None else 0,
         "tool_pose_rows": len(poses),
@@ -379,6 +441,7 @@ def coerce_quality_row(row):
         "task_id",
         "T",
         "pool_jpg",
+        "pool1_jpg",
         "scan_2d_jpg",
         "paper_aruco_jpg",
         "tool_pose_rows",
@@ -386,6 +449,8 @@ def coerce_quality_row(row):
         "csv_bad_rows",
         "scan_2d_repeat_count",
         "unique_scan_2d_frames",
+        "pool1_repeat_count",
+        "unique_pool1_frames",
         "paper_aruco_repeat_count",
         "unique_paper_aruco_frames",
     }
@@ -394,6 +459,8 @@ def coerce_quality_row(row):
         "pool_to_tool_pose_mean_dt_sec",
         "pool_to_scan_2d_max_dt_sec",
         "pool_to_scan_2d_mean_dt_sec",
+        "pool_to_pool1_max_dt_sec",
+        "pool_to_pool1_mean_dt_sec",
         "pool_to_paper_aruco_max_dt_sec",
         "pool_to_paper_aruco_mean_dt_sec",
     }
@@ -433,6 +500,54 @@ def load_existing_episode_quality(episode_idx, session_dir, out_dir, cached_rows
     }
 
 
+def discover_session_dirs(raw_dir, session_start=None, session_end=None):
+    """List session dirs. Supports either:
+    - single-day: raw_dir/HH-MM-SS/
+    - multi-day root: raw_dir/YYYY-MM-DD/HH-MM-SS/
+    """
+    raw_dir = Path(raw_dir)
+    children = sorted(path for path in raw_dir.iterdir() if path.is_dir())
+    if not children:
+        return []
+
+    # Prefer YYYY-MM-DD children even if raw_dir also has unrelated folders
+    # (e.g. probe_*, staging). Require at least one day dir to enter multi-day mode.
+    day_dirs = [p for p in children if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name)]
+    if day_dirs:
+        session_dirs = []
+        for day_dir in day_dirs:
+            for session_dir in sorted(path for path in day_dir.iterdir() if path.is_dir()):
+                key = f"{day_dir.name}/{session_dir.name}"
+                if session_start and key < session_start:
+                    continue
+                if session_end and key > session_end:
+                    continue
+                session_dirs.append(session_dir)
+        return session_dirs
+
+    # single-day layout
+    session_dirs = children
+    if session_start or session_end:
+        filtered = []
+        for session_dir in session_dirs:
+            key = f"{session_dir.parent.name}/{session_dir.name}"
+            bare = session_dir.name
+            if session_start and key < session_start and bare < session_start.split("/")[-1]:
+                # allow bare HH-MM-SS compare when start has no date mismatch intent
+                if "/" in session_start and key < session_start:
+                    continue
+                if "/" not in session_start and bare < session_start:
+                    continue
+            if session_end:
+                if "/" in session_end and key > session_end:
+                    continue
+                if "/" not in session_end and bare > session_end:
+                    continue
+            filtered.append(session_dir)
+        session_dirs = filtered
+    return session_dirs
+
+
 def main():
     args = parse_args()
     raw_dir = Path(args.raw_dir)
@@ -441,11 +556,14 @@ def main():
 
     task_map = load_task_map(args.task_map)
 
-    session_dirs = sorted(path for path in raw_dir.iterdir() if path.is_dir())
+    session_dirs = discover_session_dirs(raw_dir, args.session_start, args.session_end)
     if args.max_sessions is not None:
         session_dirs = session_dirs[:args.max_sessions]
     if not session_dirs:
-        raise FileNotFoundError(f"No session directories found in {raw_dir}")
+        raise FileNotFoundError(
+            f"No session directories found in {raw_dir} "
+            f"(session_start={args.session_start}, session_end={args.session_end})"
+        )
     if args.start_episode < 0:
         raise ValueError("--start_episode must be >= 0")
     if args.start_episode >= len(session_dirs):
@@ -457,7 +575,21 @@ def main():
     quality_rows = []
     converted_count = 0
     skipped_count = 0
-    for episode_idx, session_dir in enumerate(session_dirs):
+    next_episode_idx = 0
+    for session_dir in session_dirs:
+        session_name = f"{session_dir.parent.name}/{session_dir.name}"
+        pool_dir = session_dir / CAMERA_CONFIGS["pool"]["raw_dir"]
+        scan_dir = session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"]
+        if not any(pool_dir.glob("*.jpg")) and not any(pool_dir.glob("*.png")):
+            print(f"SKIP empty pool images: {session_name}")
+            skipped_count += 1
+            continue
+        if not any(scan_dir.glob("*.jpg")) and not any(scan_dir.glob("*.png")):
+            print(f"SKIP empty scan_2d images: {session_name}")
+            skipped_count += 1
+            continue
+
+        episode_idx = next_episode_idx
         out_path = out_dir / f"episode_{episode_idx}.hdf5"
         if episode_idx < args.start_episode:
             print(f"Skipping episode_{episode_idx} (already converted): {session_dir}")
@@ -465,6 +597,7 @@ def main():
                 episode_idx, session_dir, out_dir, cached_rows,
             ))
             skipped_count += 1
+            next_episode_idx += 1
             continue
 
         if out_path.exists() and not args.overwrite:
@@ -473,10 +606,10 @@ def main():
                 episode_idx, session_dir, out_dir, cached_rows,
             ))
             skipped_count += 1
+            next_episode_idx += 1
             continue
 
         print(f"Converting episode_{episode_idx}: {session_dir}")
-        session_name = f"{session_dir.parent.name}/{session_dir.name}"
         task_id = resolve_task_id(task_map, session_name, args.default_task_id, session_dir=session_dir)
         quality_rows.append(convert_session(
             episode_idx,
@@ -488,6 +621,7 @@ def main():
             task_id=task_id,
         ))
         converted_count += 1
+        next_episode_idx += 1
 
     manifest_fields = ["episode_id", "session", "status", "task_id", "hdf5_path", "T"]
     quality_fields = [
@@ -497,6 +631,7 @@ def main():
         "task_id",
         "T",
         "pool_jpg",
+        "pool1_jpg",
         "scan_2d_jpg",
         "paper_aruco_jpg",
         "tool_pose_rows",
@@ -508,6 +643,10 @@ def main():
         "pool_to_scan_2d_mean_dt_sec",
         "scan_2d_repeat_count",
         "unique_scan_2d_frames",
+        "pool_to_pool1_max_dt_sec",
+        "pool_to_pool1_mean_dt_sec",
+        "pool1_repeat_count",
+        "unique_pool1_frames",
         "pool_to_paper_aruco_max_dt_sec",
         "pool_to_paper_aruco_mean_dt_sec",
         "paper_aruco_repeat_count",
@@ -522,7 +661,11 @@ def main():
         "pool": [256, 320, 3],
         "scan_2d": [256, 320, 3],
     }
-    if any(row.get("paper_aruco_jpg", 0) for row in quality_rows):
+    if any(int(row.get("pool1_jpg", 0) or 0) for row in quality_rows):
+        # Keep pool1 next to pool for dual-melt-pool policies.
+        camera_names = ["pool", "pool1", "scan_2d"]
+        image_shapes["pool1"] = [256, 320, 3]
+    if any(int(row.get("paper_aruco_jpg", 0) or 0) for row in quality_rows):
         camera_names.append("paper_aruco")
         image_shapes["paper_aruco"] = [256, 320, 3]
 
