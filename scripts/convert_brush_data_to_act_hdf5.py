@@ -500,10 +500,21 @@ def load_existing_episode_quality(episode_idx, session_dir, out_dir, cached_rows
     }
 
 
+# Non-teach runs to skip, e.g. 10-16-53_infer / 10-00-13-draw
+_EXCLUDED_SESSION_SUFFIX_RE = re.compile(r"(?:^|[_-])(infer|draw)$", re.IGNORECASE)
+
+
+def is_excluded_session_name(name: str) -> bool:
+    """True for session folders ending with infer/draw (teach-adjacent runs)."""
+    return bool(_EXCLUDED_SESSION_SUFFIX_RE.search(name))
+
+
 def discover_session_dirs(raw_dir, session_start=None, session_end=None):
     """List session dirs. Supports either:
     - single-day: raw_dir/HH-MM-SS/
     - multi-day root: raw_dir/YYYY-MM-DD/HH-MM-SS/
+
+    Skips folders whose names end with infer/draw (e.g. *_infer, *-draw).
     """
     raw_dir = Path(raw_dir)
     children = sorted(path for path in raw_dir.iterdir() if path.is_dir())
@@ -517,6 +528,8 @@ def discover_session_dirs(raw_dir, session_start=None, session_end=None):
         session_dirs = []
         for day_dir in day_dirs:
             for session_dir in sorted(path for path in day_dir.iterdir() if path.is_dir()):
+                if is_excluded_session_name(session_dir.name):
+                    continue
                 key = f"{day_dir.name}/{session_dir.name}"
                 if session_start and key < session_start:
                     continue
@@ -526,7 +539,9 @@ def discover_session_dirs(raw_dir, session_start=None, session_end=None):
         return session_dirs
 
     # single-day layout
-    session_dirs = children
+    session_dirs = [
+        p for p in children if not is_excluded_session_name(p.name)
+    ]
     if session_start or session_end:
         filtered = []
         for session_dir in session_dirs:

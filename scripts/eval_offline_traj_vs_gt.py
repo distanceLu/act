@@ -283,14 +283,14 @@ def print_step_comparison(
     rel_eps_m: float,
     rel_eps_rad: float,
 ) -> dict[str, Any]:
-    """Print GT vs pred deltas and relative errors; return aggregate rel-error stats."""
+    """Print GT vs pred deltas and relative-error %; return aggregate stats."""
     if not rows:
         return {}
 
     print("\n=== STEP COMPARE: GT delta vs pred ===")
     print(
         "说明: xyz 单位 mm，rot 单位 rad；"
-        f"相对误差 rel = |pred-gt| / max(|gt|, eps)，eps_m={rel_eps_m:g}，eps_rad={rel_eps_rad:g}"
+        f"相对误差% = 100 * |pred-gt| / max(|gt|, eps)，eps_m={rel_eps_m:g}，eps_rad={rel_eps_rad:g}"
     )
 
     rel_xyz_list: list[float] = []
@@ -315,6 +315,9 @@ def print_step_comparison(
         )
         rel_dim = np.abs(pred - gt) / denom
         abs_err = np.abs(pred - gt)
+        rel_xyz_pct = 100.0 * rel_xyz
+        rel_rot_pct = 100.0 * rel_rot
+        rel_dim_pct = 100.0 * rel_dim
         rel_xyz_list.append(rel_xyz)
         rel_rot_list.append(rel_rot)
         rel_dim_list.append(rel_dim)
@@ -326,7 +329,7 @@ def print_step_comparison(
 
         print(f"\n---------- step t={t} ----------")
         print(
-            f"gt_xyz_mm:   dx={gt_xyz_mm[0]:+.4f}  dy={gt_xyz_mm[1]:+.4f}  *dz={gt_xyz_mm[2]:+.4f}"  
+            f"gt_xyz_mm:   dx={gt_xyz_mm[0]:+.4f}  dy={gt_xyz_mm[1]:+.4f}  *dz={gt_xyz_mm[2]:+.4f}"
         )
         print(
             f"pred_xyz_mm: dx={pred_xyz_mm[0]:+.4f}  dy={pred_xyz_mm[1]:+.4f}  *dz={pred_xyz_mm[2]:+.4f}"
@@ -334,7 +337,7 @@ def print_step_comparison(
         print(
             f"err_xyz_mm:  dx={err_xyz_mm[0]:+.4f}  dy={err_xyz_mm[1]:+.4f}  dz={err_xyz_mm[2]:+.4f}"
         )
-        print(f"rel_xyz:     {rel_xyz:.4f}")
+        print(f"rel_xyz:     {rel_xyz:.4f}  ({rel_xyz_pct:.2f}%)")
         print(
             f"gt_rot_rad:  rx={gt[3]:+.6f}  ry={gt[4]:+.6f}  rz={gt[5]:+.6f}"
         )
@@ -344,16 +347,23 @@ def print_step_comparison(
         print(
             f"err_rot_rad: rx={abs_err[3]:+.6f}  ry={abs_err[4]:+.6f}  rz={abs_err[5]:+.6f}"
         )
-        print(f"rel_rot:     {rel_rot:.4f}")
+        print(f"rel_rot:     {rel_rot:.4f}  ({rel_rot_pct:.2f}%)")
         print(
             f"rel_dim:     dx={rel_dim[0]:.4f}  dy={rel_dim[1]:.4f}  dz={rel_dim[2]:.4f}  "
             f"rx={rel_dim[3]:.4f}  ry={rel_dim[4]:.4f}  rz={rel_dim[5]:.4f}"
         )
+        print(
+            f"rel_dim_%:   dx={rel_dim_pct[0]:.2f}%  dy={rel_dim_pct[1]:.2f}%  dz={rel_dim_pct[2]:.2f}%  "
+            f"rx={rel_dim_pct[3]:.2f}%  ry={rel_dim_pct[4]:.2f}%  rz={rel_dim_pct[5]:.2f}%"
+        )
 
         row["rel_xyz"] = rel_xyz
         row["rel_rot"] = rel_rot
+        row["rel_xyz_pct"] = rel_xyz_pct
+        row["rel_rot_pct"] = rel_rot_pct
         for i, name in enumerate(DIM_NAMES):
             row[f"rel_{name}"] = float(rel_dim[i])
+            row[f"rel_{name}_pct"] = float(rel_dim_pct[i])
 
     rel_dims = np.stack(rel_dim_list, axis=0)
     stats = {
@@ -361,18 +371,37 @@ def print_step_comparison(
         "rel_xyz_median": float(np.median(rel_xyz_list)),
         "rel_rot_mean": float(np.mean(rel_rot_list)),
         "rel_rot_median": float(np.median(rel_rot_list)),
+        "rel_xyz_pct_mean": float(100.0 * np.mean(rel_xyz_list)),
+        "rel_xyz_pct_median": float(100.0 * np.median(rel_xyz_list)),
+        "rel_rot_pct_mean": float(100.0 * np.mean(rel_rot_list)),
+        "rel_rot_pct_median": float(100.0 * np.median(rel_rot_list)),
         "rel_per_dim_mean": {
             name: float(np.mean(rel_dims[:, i])) for i, name in enumerate(DIM_NAMES)
         },
+        "rel_per_dim_pct_mean": {
+            name: float(100.0 * np.mean(rel_dims[:, i])) for i, name in enumerate(DIM_NAMES)
+        },
     }
-    print("\n=== RELATIVE ERROR SUMMARY ===")
-    print(f"rel_xyz_mean:   {stats['rel_xyz_mean']:.4f}")
-    print(f"rel_xyz_median: {stats['rel_xyz_median']:.4f}")
-    print(f"rel_rot_mean:   {stats['rel_rot_mean']:.4f}")
-    print(f"rel_rot_median: {stats['rel_rot_median']:.4f}")
+    print("\n=== RELATIVE ERROR SUMMARY (mean over steps) ===")
     print(
-        "rel_per_dim_mean: "
-        + "  ".join(f"{k}={v:.4f}" for k, v in stats["rel_per_dim_mean"].items())
+        f"rel_xyz_mean:   {stats['rel_xyz_mean']:.4f}  "
+        f"({stats['rel_xyz_pct_mean']:.2f}%)"
+    )
+    print(
+        f"rel_xyz_median: {stats['rel_xyz_median']:.4f}  "
+        f"({stats['rel_xyz_pct_median']:.2f}%)"
+    )
+    print(
+        f"rel_rot_mean:   {stats['rel_rot_mean']:.4f}  "
+        f"({stats['rel_rot_pct_mean']:.2f}%)"
+    )
+    print(
+        f"rel_rot_median: {stats['rel_rot_median']:.4f}  "
+        f"({stats['rel_rot_pct_median']:.2f}%)"
+    )
+    print(
+        "rel_per_dim_mean_%: "
+        + "  ".join(f"{k}={v:.2f}%" for k, v in stats["rel_per_dim_pct_mean"].items())
     )
     return stats
 
@@ -688,8 +717,15 @@ def main() -> int:
             overall["rel_xyz_median"] = float(np.median([r["rel_xyz"] for r in all_rows]))
             overall["rel_rot_mean"] = float(np.mean([r["rel_rot"] for r in all_rows]))
             overall["rel_rot_median"] = float(np.median([r["rel_rot"] for r in all_rows]))
+            overall["rel_xyz_pct_mean"] = 100.0 * overall["rel_xyz_mean"]
+            overall["rel_xyz_pct_median"] = 100.0 * overall["rel_xyz_median"]
+            overall["rel_rot_pct_mean"] = 100.0 * overall["rel_rot_mean"]
+            overall["rel_rot_pct_median"] = 100.0 * overall["rel_rot_median"]
             overall["rel_per_dim_mean"] = {
                 name: float(np.mean([r[f"rel_{name}"] for r in all_rows])) for name in DIM_NAMES
+            }
+            overall["rel_per_dim_pct_mean"] = {
+                name: 100.0 * val for name, val in overall["rel_per_dim_mean"].items()
             }
 
     write_csv(out_dir / "per_step.csv", all_rows)
@@ -720,15 +756,34 @@ def main() -> int:
         "xyz_l2_mm_mean",
         "rot_l2_rad_mean",
         "rel_xyz_mean",
+        "rel_xyz_pct_mean",
         "rel_xyz_median",
+        "rel_xyz_pct_median",
         "rel_rot_mean",
+        "rel_rot_pct_mean",
         "rel_rot_median",
+        "rel_rot_pct_median",
         "rel_per_dim_mean",
+        "rel_per_dim_pct_mean",
         "bin_dim_acc_mean",
         "bin_all_exact_rate",
     ]:
         if key in overall:
-            print(f"{key}: {overall[key]}")
+            val = overall[key]
+            if key == "rel_per_dim_pct_mean":
+                print(
+                    f"{key}: "
+                    + "  ".join(f"{k}={v:.2f}%" for k, v in val.items())
+                )
+            elif key in (
+                "rel_xyz_pct_mean",
+                "rel_xyz_pct_median",
+                "rel_rot_pct_mean",
+                "rel_rot_pct_median",
+            ):
+                print(f"{key}: {val:.2f}%")
+            else:
+                print(f"{key}: {val}")
     print("\n=== USED TRAJECTORIES ===")
     for traj in used_trajectories:
         eid = traj["episode_id"]

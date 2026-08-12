@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# 2026-08-05 command-delta 离散 ACT 训练（仅新方案，不兼容旧归一化权重）。
+# 三相机主线训练（pool+pool1+paper_aruco，无 scan_2d）
+# command-delta 离散 ACT；数据集见 constants.py 中该 task 的 dataset_dir
 # - 不做 action 归一化（物理 m/rad）
 # - 训练时按维自动生成范围表，写入 {BRUSH_CKPT_DIR}/action_bin_bounds.csv
+# - 快速验证：默认只训 dz（其余 dx/dy/drx/dry/drz 的 CE loss 被 mask）
 # 可选：ACTION_BIN_TABLE=物理单位 CSV 覆盖自动表
 set -euo pipefail
 
@@ -9,7 +11,7 @@ ROOT="/home/shugen/yanjie"
 ACT_ROOT="${ROOT}/act"
 
 # ======================== 可直接修改的训练参数 ========================
-CKPT_BASE="${BRUSH_CKPT_BASE:-/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1_perdim}"
+CKPT_BASE="${BRUSH_CKPT_BASE:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim}"
 RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 if [[ -z "${BRUSH_CKPT_DIR:-}" ]]; then
   export BRUSH_CKPT_DIR="${CKPT_BASE}_${RUN_STAMP}"
@@ -21,8 +23,10 @@ ACTION_BIN_TABLE="${ACTION_BIN_TABLE:-}"
 export USE_QPOS="${USE_QPOS:-0}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export ALLOW_OVERWRITE="${ALLOW_OVERWRITE:-0}"
+# 只对这些动作维算 CE/L1；空字符串=全维。默认 dz（仅 z 轴平移）
+ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dz}"
 
-TASK_NAME="brush_tool_pose_2026_08_05_dualpool_cmd_delta"
+TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
 POLICY_CLASS="ACT"
 ACTION_TYPE="discrete"
 NUM_ACTION_BINS=256
@@ -59,20 +63,33 @@ if [[ -n "${ACTION_BIN_TABLE}" ]]; then
   BIN_TABLE_ARGS+=(--action_bin_table "${ACTION_BIN_TABLE}")
 fi
 
+LOSS_DIM_ARGS=()
+if [[ -n "${ACTION_LOSS_DIMS}" ]]; then
+  # shellcheck disable=SC2206
+  LOSS_DIM_ARGS+=(--action_loss_dims ${ACTION_LOSS_DIMS})
+fi
+
 mkdir -p "${BRUSH_CKPT_DIR}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "${CONDA_ENV}"
 cd "${ACT_ROOT}"
 
-echo "=== 离散 ACT 训练：物理范围表 + 取消 action 归一化 ==="
+echo "=== 三相机离散 ACT 训练（无 scan_2d）==="
 echo "task=${TASK_NAME}"
+echo "cameras=pool pool1 paper_aruco"
+echo "dataset=/data/yanjie/act/brush_hdf5/2026-08-12_dualpool_paper_cmd_delta"
 echo "checkpoint=${BRUSH_CKPT_DIR}"
 echo "action = command_tcp[t+1] - actual_tcp[t]  (raw m/rad, no normalize)"
 if [[ -n "${ACTION_BIN_TABLE}" ]]; then
   echo "action_bin_table_override=${ACTION_BIN_TABLE}"
 else
   echo "action_bin_table=auto -> ${BRUSH_CKPT_DIR}/action_bin_bounds.csv"
+fi
+if [[ -n "${ACTION_LOSS_DIMS}" ]]; then
+  echo "action_loss_dims=${ACTION_LOSS_DIMS}  (dx dy dz drx dry drz; others masked)"
+else
+  echo "action_loss_dims=all"
 fi
 echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP/qpos)"
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
@@ -85,6 +102,7 @@ exec python3 imitate_episodes.py \
   --action_type "${ACTION_TYPE}" \
   --num_action_bins "${NUM_ACTION_BINS}" \
   "${BIN_TABLE_ARGS[@]}" \
+  "${LOSS_DIM_ARGS[@]}" \
   --kl_weight "${KL_WEIGHT}" \
   --chunk_size "${CHUNK_SIZE}" \
   --hidden_dim "${HIDDEN_DIM}" \

@@ -6,7 +6,8 @@ Action semantics (correct teach-command delta):
 aligned on the pool-camera timeline.
 
 HDF5 contents intended for discrete ACT:
-  /observations/images/{pool,pool1,scan_2d,paper_aruco}
+  /observations/images/{pool,pool1,scan_2d,paper_aruco}   # default 4-cam
+  /observations/images/{pool,pool1,paper_aruco}            # --cameras without scan_2d
   /observations/qpos   = actual_tcp[t]   # required by existing ACT encoder/infer
   /action              = delta 6D
 
@@ -53,6 +54,8 @@ compute_qvel = _BASE.compute_qvel
 
 
 COMMAND_CSV = "robot_state/robot_command_state.csv"
+DEFAULT_CAMERAS = ["pool", "pool1", "scan_2d", "paper_aruco"]
+ALLOWED_CAMERAS = {"pool", "pool1", "scan_2d", "paper_aruco"}
 
 
 def parse_args():
@@ -79,11 +82,38 @@ def parse_args():
     parser.add_argument("--compression", default="lzf", choices=["none", "lzf", "gzip"])
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
+        "--cameras",
+        nargs="+",
+        default=list(DEFAULT_CAMERAS),
+        help=(
+            "Image cameras to pack into HDF5. Default keeps 4-cam "
+            "(pool pool1 scan_2d paper_aruco). For 3-cam mainline use: "
+            "pool pool1 paper_aruco"
+        ),
+    )
+    parser.add_argument(
         "--omit_qpos",
         action="store_true",
         help="Do not write /observations/qpos. Breaks current ACT train/infer unless code is changed.",
     )
     return parser.parse_args()
+
+
+def normalize_cameras(cameras) -> list[str]:
+    names = [str(name).strip() for name in cameras if str(name).strip()]
+    if not names:
+        raise ValueError("--cameras must not be empty")
+    if "pool" not in names:
+        raise ValueError("--cameras must include pool (timeline anchor)")
+    unknown = [name for name in names if name not in ALLOWED_CAMERAS]
+    if unknown:
+        raise ValueError(f"Unsupported cameras: {unknown}; allowed={sorted(ALLOWED_CAMERAS)}")
+    # Preserve caller order but drop duplicates.
+    ordered: list[str] = []
+    for name in names:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
 
 
 def wrap_angle(delta: np.ndarray) -> np.ndarray:
@@ -167,13 +197,21 @@ def write_episode_hdf5(
     pool1_paths=None,
     task_id: int = 0,
     omit_qpos: bool = False,
+    include_scan: bool = True,
 ):
     actual_indices = nearest_indices(cmd_timestamps, pool_timestamps)
     # For each pool frame t, take command pose nearest to the next pool timestamp.
     next_pool_timestamps = np.concatenate([pool_timestamps[1:], pool_timestamps[-1:]])
     command_next_indices = nearest_indices(cmd_timestamps, next_pool_timestamps)
 
-    scan_indices = nearest_indices(scan_timestamps, pool_timestamps)
+    scan_indices = None
+    scan_dt = np.asarray([], dtype=np.float64)
+    scan_repeats = 0
+    if include_scan:
+        scan_indices = nearest_indices(scan_timestamps, pool_timestamps)
+        scan_dt = np.abs(scan_timestamps[scan_indices] - pool_timestamps) * timestamp_scale
+        scan_repeats = len(scan_indices) - len(np.unique(scan_indices))
+
     paper_indices = None
     paper_dt = np.asarray([], dtype=np.float64)
     paper_repeats = 0
@@ -199,8 +237,6 @@ def write_episode_hdf5(
 
     pose_dt = np.abs(cmd_timestamps[actual_indices] - pool_timestamps) * timestamp_scale
     cmd_next_dt = np.abs(cmd_timestamps[command_next_indices] - next_pool_timestamps) * timestamp_scale
-    scan_dt = np.abs(scan_timestamps[scan_indices] - pool_timestamps) * timestamp_scale
-    scan_repeats = len(scan_indices) - len(np.unique(scan_indices))
 
     image_compression = None if compression == "none" else compression
     with h5py.File(out_path, "w", rdcc_nbytes=1024 ** 2 * 2) as root:
@@ -218,8 +254,9 @@ def write_episode_hdf5(
         root.attrs["delta_rotation_unit"] = "rad"
         root.attrs["pool_to_actual_tcp_max_dt_sec"] = max_or_zero(pose_dt)
         root.attrs["pool_next_to_command_tcp_max_dt_sec"] = max_or_zero(cmd_next_dt)
-        root.attrs["pool_to_scan_2d_max_dt_sec"] = max_or_zero(scan_dt)
-        root.attrs["scan_2d_repeat_count"] = int(scan_repeats)
+        if include_scan:
+            root.attrs["pool_to_scan_2d_max_dt_sec"] = max_or_zero(scan_dt)
+            root.attrs["scan_2d_repeat_count"] = int(scan_repeats)
         root.attrs["action_xyz_abs_mean_m"] = float(np.mean(np.linalg.norm(action[:, :3], axis=1)))
         root.attrs["action_xyz_abs_max_m"] = float(np.max(np.linalg.norm(action[:, :3], axis=1)))
         if pool1_indices is not None:
@@ -237,7 +274,6 @@ def write_episode_hdf5(
         root.create_dataset("action", data=action)
 
         pool_h, pool_w = CAMERA_CONFIGS["pool"]["size"][1], CAMERA_CONFIGS["pool"]["size"][0]
-        scan_h, scan_w = CAMERA_CONFIGS["scan_2d"]["size"][1], CAMERA_CONFIGS["scan_2d"]["size"][0]
         pool_ds = images.create_dataset(
             "pool",
             (len(pool_paths), pool_h, pool_w, 3),
@@ -245,13 +281,16 @@ def write_episode_hdf5(
             chunks=(1, pool_h, pool_w, 3),
             compression=image_compression,
         )
-        scan_ds = images.create_dataset(
-            "scan_2d",
-            (len(pool_paths), scan_h, scan_w, 3),
-            dtype="uint8",
-            chunks=(1, scan_h, scan_w, 3),
-            compression=image_compression,
-        )
+        scan_ds = None
+        if include_scan:
+            scan_h, scan_w = CAMERA_CONFIGS["scan_2d"]["size"][1], CAMERA_CONFIGS["scan_2d"]["size"][0]
+            scan_ds = images.create_dataset(
+                "scan_2d",
+                (len(pool_paths), scan_h, scan_w, 3),
+                dtype="uint8",
+                chunks=(1, scan_h, scan_w, 3),
+                compression=image_compression,
+            )
         pool1_ds = None
         if pool1_indices is not None:
             pool1_h, pool1_w = CAMERA_CONFIGS["pool1"]["size"][1], CAMERA_CONFIGS["pool1"]["size"][0]
@@ -275,9 +314,10 @@ def write_episode_hdf5(
 
         for idx, pool_path in enumerate(pool_paths):
             pool_ds[idx] = read_resize_rgb(pool_path, CAMERA_CONFIGS["pool"]["size"])
-            scan_ds[idx] = read_resize_rgb(
-                scan_paths[scan_indices[idx]], CAMERA_CONFIGS["scan_2d"]["size"]
-            )
+            if include_scan and scan_ds is not None and scan_indices is not None:
+                scan_ds[idx] = read_resize_rgb(
+                    scan_paths[scan_indices[idx]], CAMERA_CONFIGS["scan_2d"]["size"]
+                )
             if pool1_indices is not None and pool1_ds is not None:
                 pool1_ds[idx] = read_resize_rgb(
                     pool1_paths[pool1_indices[idx]],
@@ -294,9 +334,9 @@ def write_episode_hdf5(
         "pool_to_actual_tcp_max_dt_sec": max_or_zero(pose_dt),
         "pool_to_actual_tcp_mean_dt_sec": float(pose_dt.mean()) if len(pose_dt) else 0.0,
         "pool_next_to_command_tcp_max_dt_sec": max_or_zero(cmd_next_dt),
-        "pool_to_scan_2d_max_dt_sec": max_or_zero(scan_dt),
-        "scan_2d_repeat_count": int(scan_repeats),
-        "unique_scan_2d_frames": int(len(np.unique(scan_indices))),
+        "pool_to_scan_2d_max_dt_sec": max_or_zero(scan_dt) if include_scan else 0.0,
+        "scan_2d_repeat_count": int(scan_repeats) if include_scan else 0,
+        "unique_scan_2d_frames": int(len(np.unique(scan_indices))) if include_scan else 0,
         "action_xyz_abs_mean_m": float(np.mean(np.linalg.norm(action[:, :3], axis=1))),
         "action_xyz_abs_max_m": float(np.max(np.linalg.norm(action[:, :3], axis=1))),
         "pool1_repeat_count": int(pool1_repeats) if pool1_indices is not None else 0,
@@ -306,7 +346,22 @@ def write_episode_hdf5(
     }
 
 
-def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compression, overwrite, task_id=0, omit_qpos=False):
+def convert_session(
+    episode_idx,
+    session_dir,
+    out_dir,
+    timestamp_scale,
+    compression,
+    overwrite,
+    task_id=0,
+    omit_qpos=False,
+    cameras=None,
+):
+    cameras = normalize_cameras(cameras or DEFAULT_CAMERAS)
+    include_scan = "scan_2d" in cameras
+    include_pool1 = "pool1" in cameras
+    include_paper = "paper_aruco" in cameras
+
     session = f"{session_dir.parent.name}/{session_dir.name}"
     out_path = out_dir / f"episode_{episode_idx}.hdf5"
     if out_path.exists() and not overwrite:
@@ -317,28 +372,40 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         raise FileNotFoundError(f"Missing {command_csv}")
 
     pool_timestamps, pool_paths = list_timestamped_images(session_dir / CAMERA_CONFIGS["pool"]["raw_dir"])
-    scan_timestamps, scan_paths = list_timestamped_images(session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"])
+    scan_timestamps = np.asarray([], dtype=np.float64)
+    scan_paths: list = []
+    if include_scan:
+        scan_timestamps, scan_paths = list_timestamped_images(
+            session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"]
+        )
     cmd_timestamps, actual_poses, command_poses = read_command_state_csv(command_csv)
 
-    pool1_dir = session_dir / CAMERA_CONFIGS["pool1"]["raw_dir"]
     pool1_timestamps = None
     pool1_paths = None
-    if pool1_dir.is_dir():
-        try:
-            pool1_timestamps, pool1_paths = list_timestamped_images(pool1_dir)
-        except FileNotFoundError:
-            pool1_timestamps = None
-            pool1_paths = None
+    if include_pool1:
+        pool1_dir = session_dir / CAMERA_CONFIGS["pool1"]["raw_dir"]
+        if pool1_dir.is_dir():
+            try:
+                pool1_timestamps, pool1_paths = list_timestamped_images(pool1_dir)
+            except FileNotFoundError:
+                pool1_timestamps = None
+                pool1_paths = None
+        # 三相机（无 scan）时 pool1 必选，禁止静默漏写 HDF5
+        if not include_scan and (pool1_paths is None or len(pool1_paths) == 0):
+            raise FileNotFoundError(f"Missing pool1 images for 3-cam session: {pool1_dir}")
 
-    paper_dir = session_dir / CAMERA_CONFIGS["paper_aruco"]["raw_dir"]
     paper_timestamps = None
     paper_paths = None
-    if paper_dir.is_dir():
-        try:
-            paper_timestamps, paper_paths = list_timestamped_images(paper_dir)
-        except FileNotFoundError:
-            paper_timestamps = None
-            paper_paths = None
+    if include_paper:
+        paper_dir = session_dir / CAMERA_CONFIGS["paper_aruco"]["raw_dir"]
+        if paper_dir.is_dir():
+            try:
+                paper_timestamps, paper_paths = list_timestamped_images(paper_dir)
+            except FileNotFoundError:
+                paper_timestamps = None
+                paper_paths = None
+        if not include_scan and (paper_paths is None or len(paper_paths) == 0):
+            raise FileNotFoundError(f"Missing paper_aruco images for 3-cam session: {paper_dir}")
 
     quality = write_episode_hdf5(
         out_path,
@@ -358,6 +425,7 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
         pool1_paths=pool1_paths,
         task_id=task_id,
         omit_qpos=omit_qpos,
+        include_scan=include_scan,
     )
     quality.update(
         {
@@ -367,18 +435,30 @@ def convert_session(episode_idx, session_dir, out_dir, timestamp_scale, compress
             "task_id": int(task_id),
             "pool_jpg": len(pool_paths),
             "pool1_jpg": len(pool1_paths) if pool1_paths is not None else 0,
-            "scan_2d_jpg": len(scan_paths),
+            "scan_2d_jpg": len(scan_paths) if include_scan else 0,
             "paper_aruco_jpg": len(paper_paths) if paper_paths is not None else 0,
             "command_state_rows": len(actual_poses),
             "hdf5_path": str(out_path),
             "omit_qpos": int(omit_qpos),
+            "cameras": " ".join(cameras),
         }
     )
     return quality
 
 
+def _has_images(folder: Path) -> bool:
+    return folder.is_dir() and (
+        any(folder.glob("*.jpg")) or any(folder.glob("*.png"))
+    )
+
+
 def main():
     args = parse_args()
+    cameras = normalize_cameras(args.cameras)
+    include_scan = "scan_2d" in cameras
+    include_pool1 = "pool1" in cameras
+    include_paper = "paper_aruco" in cameras
+
     raw_dir = Path(args.raw_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -388,6 +468,7 @@ def main():
             "WARNING: --omit_qpos is set. Existing ACT train/infer will fail until the model "
             "is changed to image-only."
         )
+    print(f"cameras={' '.join(cameras)}")
 
     task_map = load_task_map(args.task_map)
     session_dirs = discover_session_dirs(raw_dir, args.session_start, args.session_end)
@@ -408,19 +489,31 @@ def main():
         session_name = f"{session_dir.parent.name}/{session_dir.name}"
         pool_dir = session_dir / CAMERA_CONFIGS["pool"]["raw_dir"]
         scan_dir = session_dir / CAMERA_CONFIGS["scan_2d"]["raw_dir"]
+        pool1_dir = session_dir / CAMERA_CONFIGS["pool1"]["raw_dir"]
+        paper_dir = session_dir / CAMERA_CONFIGS["paper_aruco"]["raw_dir"]
         command_csv = session_dir / COMMAND_CSV
         if not command_csv.is_file():
             print(f"SKIP missing command state: {session_name}")
             skipped_count += 1
             continue
-        if not any(pool_dir.glob("*.jpg")) and not any(pool_dir.glob("*.png")):
+        if not _has_images(pool_dir):
             print(f"SKIP empty pool images: {session_name}")
             skipped_count += 1
             continue
-        if not any(scan_dir.glob("*.jpg")) and not any(scan_dir.glob("*.png")):
+        if include_scan and not _has_images(scan_dir):
             print(f"SKIP empty scan_2d images: {session_name}")
             skipped_count += 1
             continue
+        # 三相机主线（无 scan）时 pool1/paper 必选；四相机保持旧行为：pool1/paper 可选
+        if not include_scan:
+            if include_pool1 and not _has_images(pool1_dir):
+                print(f"SKIP empty pool1 images: {session_name}")
+                skipped_count += 1
+                continue
+            if include_paper and not _has_images(paper_dir):
+                print(f"SKIP empty paper_aruco images: {session_name}")
+                skipped_count += 1
+                continue
 
         episode_idx = next_episode_idx
         out_path = out_dir / f"episode_{episode_idx}.hdf5"
@@ -455,6 +548,7 @@ def main():
                 args.overwrite,
                 task_id=task_id,
                 omit_qpos=args.omit_qpos,
+                cameras=cameras,
             )
         )
         converted_count += 1
@@ -475,6 +569,7 @@ def main():
         "paper_aruco_jpg",
         "command_state_rows",
         "omit_qpos",
+        "cameras",
         "pool_to_actual_tcp_max_dt_sec",
         "pool_to_actual_tcp_mean_dt_sec",
         "pool_next_to_command_tcp_max_dt_sec",
@@ -497,6 +592,7 @@ def main():
         "out_dir": str(out_dir),
         "session_start": args.session_start,
         "session_end": args.session_end,
+        "cameras": cameras,
         "num_episodes": len(quality_rows),
         "converted_count": converted_count,
         "skipped_count": skipped_count,
@@ -515,7 +611,7 @@ def main():
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(
         f"Done. episodes={len(quality_rows)} converted={converted_count} skipped={skipped_count} "
-        f"out={out_dir}"
+        f"cameras={' '.join(cameras)} out={out_dir}"
     )
 
 

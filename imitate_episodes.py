@@ -16,6 +16,7 @@ from utils import sample_box_pose, sample_insertion_pose # robot functions
 from utils import compute_dict_mean, set_seed, detach_dict # helper functions
 from utils import load_action_bin_table, save_action_bin_table
 from policy import ACTPolicy, CNNMLPPolicy
+from policy import parse_action_loss_dims
 from visualize_episodes import save_videos
 
 from sim_env import BOX_POSE
@@ -89,6 +90,9 @@ def main(args):
                          'state_dim': state_dim,
                          'num_tasks': num_tasks,
                          'action_type': action_type,
+                         'action_loss_dims': parse_action_loss_dims(
+                             args.get('action_loss_dims'), state_dim=state_dim
+                         ),
                          }
         if action_type == 'discrete':
             # Bounds filled after load_data (data-driven physical table by default).
@@ -181,6 +185,11 @@ def main(args):
     stats['action_type'] = config['action_type']
     stats['use_qpos'] = not no_qpos
     stats['no_qpos'] = no_qpos
+    if policy_config.get('action_loss_dims') is not None:
+        stats['action_loss_dims'] = list(policy_config['action_loss_dims'])
+        print(f"action_loss_dims={stats['action_loss_dims']} (other dims masked in CE/L1)")
+    else:
+        stats['action_loss_dims'] = None
 
     if not os.path.isdir(ckpt_dir):
         os.makedirs(ckpt_dir)
@@ -599,6 +608,15 @@ if __name__ == '__main__':
         action='store_true',
         help='Withhold robot TCP/qpos from the network (feed zeros). '
              'Still keeps state_dim for ACT architecture. Written to dataset_stats.pkl as use_qpos=False.',
+    )
+    parser.add_argument(
+        '--action_loss_dims',
+        nargs='+',
+        default=None,
+        help='Only include these action dims in CE/L1 loss (pad mask still applies). '
+             'Accepts indices and/or names: dx dy dz drx dry drz. '
+             'Example for z-only: --action_loss_dims dz   (or 2). '
+             'Default: all dims.',
     )
 
     main(vars(parser.parse_args()))

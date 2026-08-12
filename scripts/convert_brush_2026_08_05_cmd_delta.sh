@@ -27,6 +27,7 @@ python3 scripts/convert_brush_command_delta_to_act_hdf5.py \
   --out_dir "${OUT_DIR}" \
   --session_start "${SESSION_START}" \
   --session_end "${SESSION_END}" \
+  --cameras pool pool1 scan_2d paper_aruco \
   --overwrite \
   "$@"
 

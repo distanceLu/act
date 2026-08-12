@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Offline: randomly pick one HDF5 episode, print GT delta vs pred, report relative error.
+# Offline: randomly pick one HDF5 episode, print GT delta vs pred, report relative error %.
 # No robot required.
 # Matches current discrete training: physical bin table + normalize_action from ckpt stats.
+# 每步输出 rel_xyz/rel_rot/rel_dim 百分比，最后输出各相对误差均值(%)。
 #
 # Override examples:
 #   EPISODE_IDS=3 bash RUN_BRUSH/04_eval_offline.sh
@@ -15,10 +16,10 @@ cd "${ROOT}/act"
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
-TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_08_05_dualpool_cmd_delta}"
-CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1_perdim_20260806_165846}"
-CKPT_NAME="${BRUSH_CKPT_NAME:-policy_epoch_4000_seed_0.ckpt}"
-OUT_DIR="${OFFLINE_EVAL_OUT:-/tmp/offline_eval_cmd_delta_perdim}"
+TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta}"
+CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260812_161300}"
+CKPT_NAME="${BRUSH_CKPT_NAME:-policy_best.ckpt}"
+OUT_DIR="${OFFLINE_EVAL_OUT:-/data/yanjie/offline_eval_cmd_delta_perdim}"
 MAX_EPISODES="${MAX_EPISODES:-}"
 EPISODE_IDS="${EPISODE_IDS:-}"
 STRIDE="${STRIDE:-1}"

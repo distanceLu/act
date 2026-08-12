@@ -7,6 +7,43 @@ from detr.main import build_ACT_model_and_optimizer, build_CNNMLP_model_and_opti
 import IPython
 e = IPython.embed
 
+# Brush / command-delta action layout: [dx, dy, dz, drx, dry, drz]
+ACTION_DIM_NAMES = ('dx', 'dy', 'dz', 'drx', 'dry', 'drz')
+
+
+def parse_action_loss_dims(spec, state_dim=None):
+    """Parse CLI/config action-loss dims into sorted unique indices.
+
+    Accepts None (all dims), ints, or names from ACTION_DIM_NAMES.
+    Examples: None, [2], ['dz'], ['dx', 'dz'], [0, 2].
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (str, int)):
+        spec = [spec]
+    if len(spec) == 0:
+        raise ValueError('action_loss_dims must not be empty; omit it to train all dims')
+    name_to_idx = {n: i for i, n in enumerate(ACTION_DIM_NAMES)}
+    idxs = []
+    for item in spec:
+        if isinstance(item, int) or (isinstance(item, str) and item.lstrip('-').isdigit()):
+            idx = int(item)
+        else:
+            key = str(item).strip().lower()
+            if key not in name_to_idx:
+                raise ValueError(
+                    f'Unknown action dim {item!r}; expected index or one of {ACTION_DIM_NAMES}'
+                )
+            idx = name_to_idx[key]
+        if idx < 0:
+            raise ValueError(f'action_loss_dims index must be >= 0, got {idx}')
+        if state_dim is not None and idx >= int(state_dim):
+            raise ValueError(
+                f'action_loss_dims index {idx} out of range for state_dim={state_dim}'
+            )
+        idxs.append(idx)
+    return sorted(set(idxs))
+
 
 def _normalize_bin_bound(value, name):
     """Accept scalar or per-dim sequence; return float or 1D float tensor-ready list."""
@@ -119,6 +156,16 @@ class ACTPolicy(nn.Module):
         self.num_action_bins = args_override.get('num_action_bins', 0)
         self.action_bin_min = _normalize_bin_bound(args_override.get('action_bin_min', -3.0), 'action_bin_min')
         self.action_bin_max = _normalize_bin_bound(args_override.get('action_bin_max', 3.0), 'action_bin_max')
+        state_dim = args_override.get('state_dim')
+        self.action_loss_dims = parse_action_loss_dims(
+            args_override.get('action_loss_dims'), state_dim=state_dim
+        )
+        if self.action_loss_dims is not None:
+            names = [
+                ACTION_DIM_NAMES[i] if i < len(ACTION_DIM_NAMES) else str(i)
+                for i in self.action_loss_dims
+            ]
+            print(f'Action loss dims (masked): indices={self.action_loss_dims} names={names}')
         if self.action_type == 'discrete':
             if self.num_action_bins <= 1:
                 raise ValueError('num_action_bins must be > 1 for discrete ACT')
@@ -179,10 +226,17 @@ class ACTPolicy(nn.Module):
             a_hat, is_pad_hat, (mu, logvar) = self.model(qpos, image, env_state, actions, is_pad, task_id=task_id)
             total_kld, dim_wise_kld, mean_kld = kl_divergence(mu, logvar)
             loss_dict = dict()
+            # valid_action: [B, T, 1] pad mask; optionally AND with per-dim train mask
             valid_action = ~is_pad.unsqueeze(-1)
+            if self.action_loss_dims is not None:
+                dim_mask = torch.zeros(
+                    actions.shape[-1], device=actions.device, dtype=torch.bool
+                )
+                dim_mask[self.action_loss_dims] = True
+                valid_action = valid_action & dim_mask.view(1, 1, -1)
             if self.action_type == 'continuous':
                 all_l1 = F.l1_loss(actions, a_hat, reduction='none')
-                l1 = (all_l1 * valid_action).mean()
+                l1 = all_l1.masked_select(valid_action.expand_as(all_l1)).mean()
                 loss_dict['l1'] = l1
                 imitation_loss = l1
             elif self.action_type == 'discrete':
