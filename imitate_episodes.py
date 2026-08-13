@@ -105,6 +105,12 @@ def main(args):
     else:
         raise NotImplementedError
 
+    init_ckpt = args.get('init_ckpt') or None
+    if init_ckpt:
+        init_ckpt = os.path.abspath(init_ckpt)
+        if not os.path.isfile(init_ckpt):
+            raise FileNotFoundError(f'--init_ckpt not found: {init_ckpt}')
+
     config = {
         'num_epochs': num_epochs,
         'ckpt_dir': ckpt_dir,
@@ -123,6 +129,7 @@ def main(args):
         'real_robot': not is_sim,
         'real_robot_eval': task_config.get('real_robot_eval', not is_sim),
         'num_tasks': num_tasks,
+        'init_ckpt': init_ckpt,
     }
 
     if is_eval:
@@ -190,6 +197,8 @@ def main(args):
         print(f"action_loss_dims={stats['action_loss_dims']} (other dims masked in CE/L1)")
     else:
         stats['action_loss_dims'] = None
+    if init_ckpt:
+        stats['init_ckpt'] = init_ckpt
 
     if not os.path.isdir(ckpt_dir):
         os.makedirs(ckpt_dir)
@@ -470,11 +479,47 @@ def train_bc(train_dataloader, val_dataloader, config):
     save_every = config['save_every']
     policy_class = config['policy_class']
     policy_config = config['policy_config']
+    init_ckpt = config.get('init_ckpt')
 
     set_seed(seed)
 
     policy = make_policy(policy_class, policy_config)
     policy.cuda()
+    if init_ckpt:
+        print(f'Loading init weights: {init_ckpt}')
+        state_dict = torch.load(init_ckpt, map_location='cuda')
+        load_status = policy.load_state_dict(state_dict, strict=True)
+        print(f'init_ckpt load: {load_status}')
+        # Discrete: ckpt carries action_bin_centers; keep discretize min/max in sync
+        # and rewrite the run's CSV/stats so inference matches training.
+        if config.get('action_type') == 'discrete' and hasattr(policy, 'action_bin_centers'):
+            from policy import sync_action_bin_bounds_from_centers
+            sync_action_bin_bounds_from_centers(policy)
+            policy_config['action_bin_min'] = policy.action_bin_min
+            policy_config['action_bin_max'] = policy.action_bin_max
+            table_out = os.path.join(ckpt_dir, 'action_bin_bounds.csv')
+            save_action_bin_table(
+                table_out,
+                policy.action_bin_min,
+                policy.action_bin_max,
+                source_note=f'synced from init_ckpt centers: {init_ckpt}',
+            )
+            stats_path = os.path.join(ckpt_dir, 'dataset_stats.pkl')
+            if os.path.isfile(stats_path):
+                with open(stats_path, 'rb') as f:
+                    stats = pickle.load(f)
+                stats['action_bin_min'] = policy.action_bin_min
+                stats['action_bin_max'] = policy.action_bin_max
+                stats['action_bin_table'] = table_out
+                stats['action_bin_bound_source'] = f'synced from init_ckpt: {init_ckpt}'
+                stats['init_ckpt'] = init_ckpt
+                with open(stats_path, 'wb') as f:
+                    pickle.dump(stats, f)
+            print(
+                f'Synced discrete bins from init_ckpt -> {table_out}\n'
+                f'  lower={policy.action_bin_min}\n'
+                f'  upper={policy.action_bin_max}'
+            )
     optimizer = make_optimizer(policy_class, policy)
     writer = SummaryWriter(log_dir=os.path.join(ckpt_dir, 'tensorboard'))
 
@@ -617,6 +662,16 @@ if __name__ == '__main__':
              'Accepts indices and/or names: dx dy dz drx dry drz. '
              'Example for z-only: --action_loss_dims dz   (or 2). '
              'Default: all dims.',
+    )
+    parser.add_argument(
+        '--init_ckpt',
+        action='store',
+        type=str,
+        default=None,
+        help='Optional path to a policy_*.ckpt to warm-start training '
+             '(model weights only; optimizer starts fresh). '
+             'For discrete ACT, action_bin_centers from the ckpt are kept and '
+             'action_bin_bounds.csv / dataset_stats.pkl are synced to match.',
     )
 
     main(vars(parser.parse_args()))

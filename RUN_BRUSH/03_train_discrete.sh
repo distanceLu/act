@@ -4,6 +4,7 @@
 # - 不做 action 归一化（物理 m/rad）
 # - 训练时按维自动生成范围表，写入 {BRUSH_CKPT_DIR}/action_bin_bounds.csv
 # - 快速验证：默认只训 dz（其余 dx/dy/drx/dry/drz 的 CE loss 被 mask）
+# - 默认从 INIT_CKPT 热启动（只加载权重，优化器重新开始）
 # 可选：ACTION_BIN_TABLE=物理单位 CSV 覆盖自动表
 set -euo pipefail
 
@@ -18,6 +19,9 @@ if [[ -z "${BRUSH_CKPT_DIR:-}" ]]; then
 else
   export BRUSH_CKPT_DIR
 fi
+# 热启动权重；空字符串=从头训
+INIT_CKPT="${INIT_CKPT:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260812_161300/policy_last.ckpt}"
+# 离散 bin 表：未显式指定时，优先用 INIT_CKPT 同目录的 action_bin_bounds.csv
 ACTION_BIN_TABLE="${ACTION_BIN_TABLE:-}"
 # 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP
 export USE_QPOS="${USE_QPOS:-0}"
@@ -35,8 +39,8 @@ CHUNK_SIZE=50
 HIDDEN_DIM=512
 DIM_FEEDFORWARD=3200
 BATCH_SIZE=32
-NUM_EPOCHS=5000
-SAVE_EVERY=1000
+NUM_EPOCHS=1000
+SAVE_EVERY=200
 NUM_TASKS=1
 LR="2e-5"
 SEED=0
@@ -47,6 +51,16 @@ if [[ -f "${BRUSH_CKPT_DIR}/policy_best.ckpt" && "${ALLOW_OVERWRITE}" != "1" ]];
   echo "拒绝覆盖已有训练结果: ${BRUSH_CKPT_DIR}/policy_best.ckpt" >&2
   echo "请换目录，或 ALLOW_OVERWRITE=1 $0，或不设 BRUSH_CKPT_DIR 以自动带时间戳。" >&2
   exit 1
+fi
+if [[ -n "${INIT_CKPT}" && ! -f "${INIT_CKPT}" ]]; then
+  echo "找不到热启动权重: ${INIT_CKPT}" >&2
+  exit 1
+fi
+if [[ -z "${ACTION_BIN_TABLE}" && -n "${INIT_CKPT}" ]]; then
+  _init_dir="$(cd "$(dirname "${INIT_CKPT}")" && pwd)"
+  if [[ -f "${_init_dir}/action_bin_bounds.csv" ]]; then
+    ACTION_BIN_TABLE="${_init_dir}/action_bin_bounds.csv"
+  fi
 fi
 if [[ -n "${ACTION_BIN_TABLE}" && ! -f "${ACTION_BIN_TABLE}" ]]; then
   echo "找不到物理范围覆盖表: ${ACTION_BIN_TABLE}" >&2
@@ -69,6 +83,11 @@ if [[ -n "${ACTION_LOSS_DIMS}" ]]; then
   LOSS_DIM_ARGS+=(--action_loss_dims ${ACTION_LOSS_DIMS})
 fi
 
+INIT_CKPT_ARGS=()
+if [[ -n "${INIT_CKPT}" ]]; then
+  INIT_CKPT_ARGS+=(--init_ckpt "${INIT_CKPT}")
+fi
+
 mkdir -p "${BRUSH_CKPT_DIR}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
@@ -81,6 +100,11 @@ echo "cameras=pool pool1 paper_aruco"
 echo "dataset=/data/yanjie/act/brush_hdf5/2026-08-12_dualpool_paper_cmd_delta"
 echo "checkpoint=${BRUSH_CKPT_DIR}"
 echo "action = command_tcp[t+1] - actual_tcp[t]  (raw m/rad, no normalize)"
+if [[ -n "${INIT_CKPT}" ]]; then
+  echo "init_ckpt=${INIT_CKPT}"
+else
+  echo "init_ckpt=(none, train from scratch)"
+fi
 if [[ -n "${ACTION_BIN_TABLE}" ]]; then
   echo "action_bin_table_override=${ACTION_BIN_TABLE}"
 else
@@ -103,6 +127,7 @@ exec python3 imitate_episodes.py \
   --num_action_bins "${NUM_ACTION_BINS}" \
   "${BIN_TABLE_ARGS[@]}" \
   "${LOSS_DIM_ARGS[@]}" \
+  "${INIT_CKPT_ARGS[@]}" \
   --kl_weight "${KL_WEIGHT}" \
   --chunk_size "${CHUNK_SIZE}" \
   --hidden_dim "${HIDDEN_DIM}" \

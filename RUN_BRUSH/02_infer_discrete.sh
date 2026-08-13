@@ -13,15 +13,15 @@ LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_4cam_2026_07_24_27_dualpool_discrete
 # ======================== 可直接修改的推理参数 ========================
 export SESSION="brush_infer_4cam_20260805_cmd_delta_perdim"
 # 必须指向 03_train_discrete.sh 新训出的目录
-export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260812_161300}"
-export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260813_144735}"
+export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_epoch_400_seed_0.ckpt}"
 export BRUSH_TASK_NAME="brush_tool_pose_2026_08_05_dualpool_cmd_delta"
 export INFER_TASK_ID="0"
 export INFER_ACTION_TYPE="discrete"
 
 export INFER_CAMERA_NAMES="pool pool1 scan_2d paper_aruco"
 export INFER_CHUNK_SIZE="50"
-export INFER_MAX_TIMESTEPS="100"
+export INFER_MAX_TIMESTEPS="300"
 export INFER_SLEEP_SEC="0.18"
 export INFER_DEVICE="cuda"
 

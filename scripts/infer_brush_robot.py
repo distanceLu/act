@@ -903,7 +903,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--safe_mov_jog", default="/safe_mov_jog")
     parser.add_argument("--target_zmq", default="", help="发送推理目标位姿到 ZMQ PUSH endpoint；设置后不直接调用 /mov_jog")
     parser.add_argument("--zmq_hwm", type=int, default=1)
-    parser.add_argument("--capture_scan", action="store_true", help="每步推理前调用 /capture_2d 刷新 scan_2d 图像")
+    parser.add_argument("--capture_scan", action="store_true", help="每步推理前经 bridge 调用 /capture_2d_image 刷新 scan_2d")
 
     parser.add_argument("--image_width", type=int, default=320)
     parser.add_argument("--image_height", type=int, default=256)

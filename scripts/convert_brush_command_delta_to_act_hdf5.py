@@ -82,6 +82,15 @@ def parse_args():
     parser.add_argument("--compression", default="lzf", choices=["none", "lzf", "gzip"])
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
+        "--append",
+        action="store_true",
+        help=(
+            "Append mode: keep existing episode_*.hdf5, skip sessions already in the dataset "
+            "(by quality_report/source_session), and write new episodes from max_id+1. "
+            "Mutually exclusive with --overwrite."
+        ),
+    )
+    parser.add_argument(
         "--cameras",
         nargs="+",
         default=list(DEFAULT_CAMERAS),
@@ -452,8 +461,91 @@ def _has_images(folder: Path) -> bool:
     )
 
 
+def max_existing_episode_idx(out_dir: Path) -> int:
+    """Return max N for episode_N.hdf5, or -1 if none."""
+    max_idx = -1
+    for path in out_dir.glob("episode_*.hdf5"):
+        stem = path.stem
+        if not stem.startswith("episode_"):
+            continue
+        try:
+            idx = int(stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if idx > max_idx:
+            max_idx = idx
+    return max_idx
+
+
+def _attr_str(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def load_existing_session_names(out_dir: Path, cached_rows: dict) -> set[str]:
+    """Sessions already packed: quality_report + HDF5 source_session attrs."""
+    sessions: set[str] = set()
+    for row in cached_rows.values():
+        session = str(row.get("session", "")).strip()
+        if session:
+            sessions.add(session)
+    for path in sorted(out_dir.glob("episode_*.hdf5")):
+        try:
+            with h5py.File(path, "r") as f:
+                if "source_session" in f.attrs:
+                    session = _attr_str(f.attrs["source_session"]).strip()
+                    if session:
+                        sessions.add(session)
+        except OSError:
+            continue
+    return sessions
+
+
+def load_existing_quality_rows_for_append(out_dir: Path, cached_rows: dict) -> list[dict]:
+    """Prefer quality_report; fill gaps from episode_*.hdf5 when needed."""
+    max_idx = max_existing_episode_idx(out_dir)
+    if max_idx < 0:
+        return []
+
+    rows: list[dict] = []
+    for episode_idx in range(max_idx + 1):
+        out_path = out_dir / f"episode_{episode_idx}.hdf5"
+        if episode_idx in cached_rows:
+            rows.append(coerce_quality_row(cached_rows[episode_idx]))
+            continue
+        if not out_path.is_file():
+            # Sparse numbering is unusual; keep gap out of report.
+            continue
+        with h5py.File(out_path, "r") as f:
+            if "/observations/qpos" in f:
+                episode_len = int(f["/observations/qpos"].shape[0])
+            else:
+                episode_len = int(f["/action"].shape[0])
+            task_id = int(f.attrs["task_id"]) if "task_id" in f.attrs else 0
+            session = (
+                _attr_str(f.attrs["source_session"])
+                if "source_session" in f.attrs
+                else ""
+            )
+        rows.append(
+            {
+                "episode_id": episode_idx,
+                "session": session,
+                "status": "success",
+                "task_id": task_id,
+                "T": episode_len,
+                "hdf5_path": str(out_path),
+            }
+        )
+    return rows
+
+
 def main():
     args = parse_args()
+    if args.append and args.overwrite:
+        raise ValueError("--append and --overwrite are mutually exclusive")
+
     cameras = normalize_cameras(args.cameras)
     include_scan = "scan_2d" in cameras
     include_pool1 = "pool1" in cameras
@@ -469,6 +561,12 @@ def main():
             "is changed to image-only."
         )
     print(f"cameras={' '.join(cameras)}")
+    if args.append:
+        print("mode=append (keep existing episodes; skip already-packed sessions)")
+    elif args.overwrite:
+        print("mode=overwrite (replace episode files by index in selected range)")
+    else:
+        print("mode=resume-skip (skip existing episode files; no --overwrite/--append)")
 
     task_map = load_task_map(args.task_map)
     session_dirs = discover_session_dirs(raw_dir, args.session_start, args.session_end)
@@ -481,10 +579,22 @@ def main():
         )
 
     cached_rows = load_quality_report_rows(out_dir)
-    quality_rows = []
     converted_count = 0
     skipped_count = 0
-    next_episode_idx = 0
+    existing_sessions: set[str] = set()
+
+    if args.append:
+        quality_rows = load_existing_quality_rows_for_append(out_dir, cached_rows)
+        existing_sessions = load_existing_session_names(out_dir, cached_rows)
+        next_episode_idx = max_existing_episode_idx(out_dir) + 1
+        print(
+            f"APPEND: existing_episodes={len(quality_rows)} "
+            f"known_sessions={len(existing_sessions)} next_episode_idx={next_episode_idx}"
+        )
+    else:
+        quality_rows = []
+        next_episode_idx = 0
+
     for session_dir in session_dirs:
         session_name = f"{session_dir.parent.name}/{session_dir.name}"
         pool_dir = session_dir / CAMERA_CONFIGS["pool"]["raw_dir"]
@@ -514,6 +624,41 @@ def main():
                 print(f"SKIP empty paper_aruco images: {session_name}")
                 skipped_count += 1
                 continue
+
+        if args.append and session_name in existing_sessions:
+            print(f"SKIP already in dataset: {session_name}")
+            skipped_count += 1
+            continue
+
+        if args.append:
+            episode_idx = next_episode_idx
+            out_path = out_dir / f"episode_{episode_idx}.hdf5"
+            if out_path.exists():
+                raise FileExistsError(
+                    f"APPEND refused to overwrite existing {out_path}. "
+                    "Fix numbering or use --overwrite rebuild."
+                )
+            print(f"Appending episode_{episode_idx}: {session_dir}")
+            task_id = resolve_task_id(
+                task_map, session_name, args.default_task_id, session_dir=session_dir
+            )
+            quality_rows.append(
+                convert_session(
+                    episode_idx,
+                    session_dir,
+                    out_dir,
+                    args.timestamp_scale,
+                    args.compression,
+                    overwrite=False,
+                    task_id=task_id,
+                    omit_qpos=args.omit_qpos,
+                    cameras=cameras,
+                )
+            )
+            existing_sessions.add(session_name)
+            converted_count += 1
+            next_episode_idx += 1
+            continue
 
         episode_idx = next_episode_idx
         out_path = out_dir / f"episode_{episode_idx}.hdf5"
@@ -592,6 +737,7 @@ def main():
         "out_dir": str(out_dir),
         "session_start": args.session_start,
         "session_end": args.session_end,
+        "mode": "append" if args.append else ("overwrite" if args.overwrite else "resume-skip"),
         "cameras": cameras,
         "num_episodes": len(quality_rows),
         "converted_count": converted_count,
