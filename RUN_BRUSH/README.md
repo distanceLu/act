@@ -11,27 +11,21 @@
 
 ## 1. Safety Box 绕行
 
-当前盒子基于 2026-08-04 teach 结果，x/y 两侧各扩了 20mm：
+从盒子中心依次展示各轴极限（保持当前 TCP 姿态，只动 x/y/z）：
 
-- x local：`-194.777 .. 171.914 mm`
-- y local：`-133.822 .. 207.353 mm`
-- z local：`-25.350 .. 210.903 mm`
-- orientation 检查关闭；位置和路径检查保持开启
-
-先验证，不运动：
-
-```bash
-cd /home/shugen/yanjie/RUN_BRUSH
-./01_safety_box_loop.sh dry-run
+```text
+center → Y max → Y min → center → X max → X min → center → Z max → Z min → center
 ```
 
-确认路点后真机绕 XY 四边一圈：
+默认离边界内缩 20mm，避免 z_min 贴桌面。先 dry-run，再真机逐步确认。
 
 ```bash
+cd /home/shugen/yanjie/act/RUN_BRUSH
+./01_safety_box_loop.sh dry-run
 ./01_safety_box_loop.sh run
 ```
 
-默认距离边界 20mm，可临时调整：
+TCP 需要先在盒子内。可临时加大内缩：
 
 ```bash
 INSET_MM=30 ./01_safety_box_loop.sh dry-run

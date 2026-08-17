@@ -8,10 +8,13 @@ import csv
 import ctypes
 import os
 import pickle
+import select
 import sys
+import termios
 import time
+import tty
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -129,6 +132,56 @@ def format_pose(pose: np.ndarray) -> str:
         f"x={pose[0]:.6f}, y={pose[1]:.6f}, z={pose[2]:.6f}, "
         f"rx={pose[3]:.6f}, ry={pose[4]:.6f}, rz={pose[5]:.6f}"
     )
+
+
+class StdinQuitListener:
+    """TTY 下非阻塞检测按键 q/Q，用于推理急停。"""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled) and sys.stdin.isatty()
+        self._fd: Optional[int] = None
+        self._old_attrs = None
+        if not self.enabled:
+            return
+        self._fd = sys.stdin.fileno()
+        self._old_attrs = termios.tcgetattr(self._fd)
+        tty.setcbreak(self._fd)
+        # 清掉启动前残留按键，避免误触发
+        while select.select([sys.stdin], [], [], 0.0)[0]:
+            os.read(self._fd, 1)
+
+    def poll_quit(self) -> bool:
+        if not self.enabled or self._fd is None:
+            return False
+        if not select.select([sys.stdin], [], [], 0.0)[0]:
+            return False
+        ch = os.read(self._fd, 1)
+        try:
+            text = ch.decode("utf-8", errors="ignore")
+        except Exception:
+            return False
+        return text in ("q", "Q")
+
+    def interruptible_sleep(self, seconds: float) -> bool:
+        """睡眠最多 seconds；若检测到 q 返回 True。"""
+        if seconds <= 0:
+            return self.poll_quit()
+        deadline = time.monotonic() + float(seconds)
+        while time.monotonic() < deadline:
+            if self.poll_quit():
+                return True
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        return False
+
+    def close(self) -> None:
+        if self._fd is not None and self._old_attrs is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
+            except termios.error:
+                pass
+        self._fd = None
+        self._old_attrs = None
+        self.enabled = False
 
 
 def summarize_chunk(actions: np.ndarray) -> str:
@@ -787,44 +840,72 @@ def run(args: argparse.Namespace) -> int:
         previous_target = node.latest_pose.copy()
         infer_run_id = int(time.time() * 1000)
         print(f"infer 会话 run_id={infer_run_id}")
-        with torch.inference_mode():
-            for t in range(args.max_timesteps):
-                node.trigger_scan_capture()
-                node.wait_for_observation(args.observation_timeout_sec)
-                current_pose = node.latest_pose.copy()
-                if use_qpos:
-                    qpos_np = (current_pose - qpos_mean) / qpos_std
-                else:
-                    qpos_np = np.zeros((state_dim,), dtype=np.float32)
-                qpos = torch.from_numpy(qpos_np).float().to(device).unsqueeze(0)
-                image = node.build_image_tensor(device)
+        keyboard_stop = bool(getattr(args, "keyboard_stop", False))
+        quit_listener = StdinQuitListener(enabled=keyboard_stop)
+        if quit_listener.enabled:
+            print("键盘急停已启用：在 infer 窗口按 q 立即停止本轮推理（不再发目标）")
+        try:
+            with torch.inference_mode():
+                for t in range(args.max_timesteps):
+                    if quit_listener.poll_quit():
+                        print(f"[急停] 检测到按键 q，已在 step {t}/{args.max_timesteps} 停止推理")
+                        return 2
+                    node.trigger_scan_capture()
+                    node.wait_for_observation(args.observation_timeout_sec)
+                    if quit_listener.poll_quit():
+                        print(f"[急停] 检测到按键 q，已在 step {t + 1}/{args.max_timesteps} 停止推理")
+                        return 2
+                    current_pose = node.latest_pose.copy()
+                    if use_qpos:
+                        qpos_np = (current_pose - qpos_mean) / qpos_std
+                    else:
+                        qpos_np = np.zeros((state_dim,), dtype=np.float32)
+                    qpos = torch.from_numpy(qpos_np).float().to(device).unsqueeze(0)
+                    image = node.build_image_tensor(device)
 
-                raw_action = infer_action(policy, qpos, image, t, args, runtime)
-                if args.debug_chunk and runtime.get("last_forward_t") == t:
-                    all_actions = runtime["all_actions"].detach().cpu().numpy()[0]
-                    denorm_actions = all_actions * action_std + action_mean
-                    print(f"[chunk @ step {t + 1:04d}] {summarize_chunk(denorm_actions)}")
-                action = raw_action.squeeze(0).detach().cpu().numpy()
-                target = denorm_action_to_target(
-                    action, current_pose, action_mean, action_std, action_mode
-                )
-                target = apply_target_delta_gain(target, previous_target, args, runtime)
-                validate_target(previous_target, target, args)
+                    raw_action = infer_action(policy, qpos, image, t, args, runtime)
+                    if args.debug_chunk and runtime.get("last_forward_t") == t:
+                        all_actions = runtime["all_actions"].detach().cpu().numpy()[0]
+                        denorm_actions = all_actions * action_std + action_mean
+                        print(f"[chunk @ step {t + 1:04d}] {summarize_chunk(denorm_actions)}")
+                    action = raw_action.squeeze(0).detach().cpu().numpy()
+                    target = denorm_action_to_target(
+                        action, current_pose, action_mean, action_std, action_mode
+                    )
+                    target = apply_target_delta_gain(target, previous_target, args, runtime)
+                    validate_target(previous_target, target, args)
 
-                print(f"[{t + 1:04d}/{args.max_timesteps}] target {format_pose(target)}")
-                if csv_writer is not None:
-                    csv_writer.writerow([f"infer_{t + 1:04d}", *[float(value) for value in target.tolist()]])
-                    if csv_handle is not None:
-                        csv_handle.flush()
-                if target_publisher is not None:
-                    target_publisher.send_target(t + 1, target, infer_run_id)
-                elif args.execute and not node.move_absolute(target):
-                    return 1
-                previous_target = target
+                    print_action = str(getattr(args, "print_action", "target") or "target").lower()
+                    if print_action == "delta":
+                        delta = target.astype(np.float64) - current_pose.astype(np.float64)
+                        delta[3:] = wrap_angle(delta[3:])
+                        print(
+                            f"[{t + 1:04d}/{args.max_timesteps}] delta "
+                            f"{format_pose(delta.astype(np.float32))}"
+                        )
+                    else:
+                        print(f"[{t + 1:04d}/{args.max_timesteps}] target {format_pose(target)}")
+                    if csv_writer is not None:
+                        csv_writer.writerow(
+                            [f"infer_{t + 1:04d}", *[float(value) for value in target.tolist()]]
+                        )
+                        if csv_handle is not None:
+                            csv_handle.flush()
+                    if target_publisher is not None:
+                        target_publisher.send_target(t + 1, target, infer_run_id)
+                    elif args.execute and not node.move_absolute(target):
+                        return 1
+                    previous_target = target
 
-                if args.sleep_sec > 0:
-                    time.sleep(args.sleep_sec)
-        return 0
+                    if args.sleep_sec > 0:
+                        if quit_listener.interruptible_sleep(args.sleep_sec):
+                            print(
+                                f"[急停] 检测到按键 q，已在 step {t + 1}/{args.max_timesteps} 停止推理"
+                            )
+                            return 2
+            return 0
+        finally:
+            quit_listener.close()
     finally:
         if target_publisher is not None:
             target_publisher.close()
@@ -921,6 +1002,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--allow_large_steps", action="store_true")
     parser.add_argument("--debug_chunk", action="store_true", help="打印每次 ACT forward 的完整 action chunk 空间跨度")
     parser.add_argument("--record_targets_csv", default="", help="把每步 infer target 记录成 run-inspection 可读取的 CSV")
+    parser.add_argument(
+        "--print_action",
+        default="target",
+        choices=["target", "delta"],
+        help="infer 窗口逐步打印：target=绝对 TCP；delta=相对当前位姿的 x/y/z/rx/ry/rz",
+    )
+    parser.add_argument(
+        "--keyboard_stop",
+        action="store_true",
+        help="启用键盘急停：infer 窗口按 q/Q 立即停止本轮推理",
+    )
     parser.add_argument("--target_delta_gain", type=float, default=1.0, help="调试用：放大 target 相对第一步 target 的 xyz 偏移，不放大姿态")
     parser.add_argument("--max_amplified_step_m", type=float, default=0.01, help="target_delta_gain 后允许的相邻 target 最大 xyz 步长；<=0 表示不限制")
     parser.add_argument(

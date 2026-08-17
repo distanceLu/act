@@ -8,20 +8,20 @@ set -euo pipefail
 
 MODE="${1:-dry-run}"
 ROOT="/home/shugen/yanjie"
-LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_4cam_2026_07_24_27_dualpool_discrete_b1.sh"
+LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 
 # ======================== 可直接修改的推理参数 ========================
-export SESSION="brush_infer_4cam_20260805_cmd_delta_perdim"
-# 必须指向 03_train_discrete.sh 新训出的目录
+export SESSION="brush_infer_3cam_20260812_cmd_delta_perdim"
+# 必须指向 03_train_discrete.sh 新训出的目录（三相机：pool+pool1+paper_aruco）
 export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260813_144735}"
-export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_epoch_400_seed_0.ckpt}"
-export BRUSH_TASK_NAME="brush_tool_pose_2026_08_05_dualpool_cmd_delta"
+export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
+export BRUSH_TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
 export INFER_TASK_ID="0"
 export INFER_ACTION_TYPE="discrete"
 
-export INFER_CAMERA_NAMES="pool pool1 scan_2d paper_aruco"
+export INFER_CAMERA_NAMES="pool pool1 paper_aruco"
 export INFER_CHUNK_SIZE="50"
-export INFER_MAX_TIMESTEPS="300"
+export INFER_MAX_TIMESTEPS="150"
 export INFER_SLEEP_SEC="0.18"
 export INFER_DEVICE="cuda"
 
@@ -39,9 +39,19 @@ export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-
 export PAPER_CAMERA_HZ="20.0"
 export PAPER_CAMERA_ZOOM="2.25"
 export INFER_RECORD_IMAGES="1"
-export INFER_RECORD_CSV="/tmp/infer_4cam_20260805_cmd_delta_perdim.csv"
+export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/yanjie/data_collect}"
+export INFER_RECORD_CSV="/tmp/infer_3cam_20260812_cmd_delta_perdim.csv"
 
 export INFER_AUTO_START="1"
+# infer 窗口逐步打印 delta x/y/z/rx/ry/rz（不再打印绝对 target）
+export INFER_PRINT_ACTION="delta"
+# 循环：infer → Enter=抬笔+小XY reset / c=不reset继续 / q=退出
+export INFER_AUTO_LOOP="1"
+export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.05}"  # 抬笔随机 5cm
+export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.10}"  # 抬笔随机 10cm
+export INFER_RESET_XY_JITTER_M="${INFER_RESET_XY_JITTER_M:-0.02}"    # XY≤2cm（硬上限）
+export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
+export INFER_KEYBOARD_STOP="1"   # infer 窗口按 q 急停本轮
 # ====================================================================
 
 case "${MODE}" in
@@ -109,9 +119,13 @@ echo "=== 离散 ACT 推理：物理范围表 + 无 action 反归一化 ==="
 echo "mode=${MODE}"
 echo "checkpoint=${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}"
 echo "task=${BRUSH_TASK_NAME}, task_id=${INFER_TASK_ID}"
+echo "cameras=${INFER_CAMERA_NAMES}"
 echo "decode=${INFER_DISCRETE_DECODE}, temperature=${INFER_DISCRETE_TEMPERATURE}"
 echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP)"
 echo "action_mode=delta: target = current_pose + predicted_physical_delta"
+echo "print_action=${INFER_PRINT_ACTION}（tmux infer 窗口逐步打印）"
+echo "auto_loop=${INFER_AUTO_LOOP}：Enter=Z∈[${INFER_RESET_LIFT_Z_MIN_M},${INFER_RESET_LIFT_Z_MAX_M}]m随机抬笔+XY≤${INFER_RESET_XY_JITTER_M}m；c=不reset继续；q=退出"
+echo "keyboard_stop=${INFER_KEYBOARD_STOP}：推理中按 q 急停"
 echo "无需网页输入：约 12 秒后自动开始推理"
 
 exec "${LAUNCHER}" "${MODE}"

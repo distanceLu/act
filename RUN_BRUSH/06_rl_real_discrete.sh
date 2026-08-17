@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# 真机离散 ACT 强化学习（PPO）一键脚本。
+# - infer / reset：复用 02_infer_discrete.sh 的 ZMQ 推理与 infer-reset
+# - PPO pipeline / loss：复用 rl/ppo_draw_triangle_discrete_replay.py
+# - 三相机主线（pool+pool1+paper_aruco，无 scan_2d），对齐 03_train_discrete.sh
+set -euo pipefail
+
+MODE="${1:-dry-run}"
+ROOT="/home/shugen/yanjie"
+LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
+ACT_ROOT="${ROOT}/act"
+
+# ======================== 可直接修改的推理 / reset 参数 ========================
+export SESSION="${SESSION:-brush_rl_3cam_20260813_cmd_delta_perdim}"
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260813_144735}"
+export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
+export BRUSH_TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
+export INFER_TASK_ID="0"
+export INFER_ACTION_TYPE="discrete"
+
+export INFER_CAMERA_NAMES="pool pool1 paper_aruco"
+export INFER_CHUNK_SIZE="50"
+export INFER_MAX_TIMESTEPS="150"
+export INFER_SLEEP_SEC="0.18"
+export INFER_DEVICE="cuda"
+
+export INFER_DISCRETE_DECODE="sample"
+export INFER_DISCRETE_TEMPERATURE="1.0"
+export INFER_TARGET_DELTA_GAIN="1"
+export INFER_MAX_AMPLIFIED_STEP="0.01"
+export INFER_OBSERVATION_TIMEOUT_SEC="60"
+export USE_QPOS="${USE_QPOS:-0}"
+
+export SAFETY_MAX_STEP_M="0.25"
+export ROS_DOMAIN_ID="9"
+export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-index0"
+export PAPER_CAMERA_HZ="20.0"
+export PAPER_CAMERA_ZOOM="2.25"
+export INFER_RECORD_IMAGES="1"
+export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/yanjie/data_collect}"
+export INFER_RECORD_CSV="/tmp/ppo_brush_real_discrete.csv"
+
+export INFER_AUTO_START="1"
+export INFER_AUTO_LOOP="0"
+export INFER_PRINT_ACTION="delta"
+export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.05}"
+export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.10}"
+export INFER_RESET_XY_JITTER_M="${INFER_RESET_XY_JITTER_M:-0.02}"
+export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
+export INFER_KEYBOARD_STOP="1"
+
+# ======================== PPO 超参（真机规模，可改） ========================
+export RL_OUTPUT_DIR="${RL_OUTPUT_DIR:-${BRUSH_CKPT_DIR}/ppo_real}"
+export RL_TOTAL_TIMESTEPS="${RL_TOTAL_TIMESTEPS:-120}"
+export RL_REPLAY_BUFFER_SIZE="${RL_REPLAY_BUFFER_SIZE:-128}"
+export RL_REPLAY_WARMUP_STEPS="${RL_REPLAY_WARMUP_STEPS:-12}"
+export RL_TRAIN_BATCH_SIZE="${RL_TRAIN_BATCH_SIZE:-12}"
+export RL_TRAIN_STEPS_PER_CYCLE="${RL_TRAIN_STEPS_PER_CYCLE:-4}"
+export RL_COLLECT_STEPS_PER_CYCLE="${RL_COLLECT_STEPS_PER_CYCLE:-4}"
+export RL_LR="${RL_LR:-1e-6}"
+export RL_REPLAN_INTERVAL="${RL_REPLAN_INTERVAL:-0}"
+export RL_PROMPT_RESET="${RL_PROMPT_RESET:-0}"
+export RL_RESUME="${RL_RESUME:-}"
+export RL_KEYBOARD_Z_STEP_M="${RL_KEYBOARD_Z_STEP_M:-0.005}"
+export RL_KEYBOARD_PENALTY="${RL_KEYBOARD_PENALTY:--1.0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+
+export INFER_ONCE_CMD="bash '${ACT_ROOT}/rl/run_ppo_brush_real_discrete.sh'"
+# ====================================================================
+
+case "${MODE}" in
+  dry-run|run|attach|kill) ;;
+  *)
+    echo "用法: $0 dry-run|run|attach|kill" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${MODE}" == "dry-run" ]]; then
+  export RL_DRY_RUN=1
+else
+  export RL_DRY_RUN=0
+fi
+
+if [[ "${MODE}" == "dry-run" || "${MODE}" == "run" ]]; then
+  if tmux has-session -t welding_collect 2>/dev/null; then
+    echo "拒绝启动：welding_collect 仍在运行，会占用熔池、3D 和纸面相机。" >&2
+    echo "请先正常结束并停止采集会话，再重新运行本脚本。" >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}" ]]; then
+  if [[ "${BRUSH_CKPT_NAME}" == "policy_best.ckpt" ]]; then
+    latest_epoch="$(ls -1 "${BRUSH_CKPT_DIR}"/policy_epoch_*_seed_0.ckpt 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "${latest_epoch}" ]]; then
+      export BRUSH_CKPT_NAME="$(basename "${latest_epoch}")"
+      echo "policy_best 尚未生成，改用 ${BRUSH_CKPT_NAME}"
+    else
+      echo "找不到权重：${BRUSH_CKPT_DIR}/policy_best.ckpt，且无 policy_epoch_*_seed_0.ckpt" >&2
+      exit 1
+    fi
+  else
+    echo "找不到权重：${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}" >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "${BRUSH_CKPT_DIR}/dataset_stats.pkl" ]]; then
+  echo "缺少 ${BRUSH_CKPT_DIR}/dataset_stats.pkl" >&2
+  exit 1
+fi
+if [[ ! -f "${BRUSH_CKPT_DIR}/action_bin_bounds.csv" ]]; then
+  echo "缺少物理范围表 ${BRUSH_CKPT_DIR}/action_bin_bounds.csv" >&2
+  echo "请先用 RUN_BRUSH/03_train_discrete.sh 训练（不兼容旧归一化离散权重）。" >&2
+  exit 1
+fi
+
+python3 - <<PY
+import pickle, sys
+from pathlib import Path
+p = Path("${BRUSH_CKPT_DIR}") / "dataset_stats.pkl"
+stats = pickle.load(p.open("rb"))
+ok = True
+if stats.get("action_type") != "discrete":
+    print(f"ERROR: action_type={stats.get('action_type')!r}，需要 discrete", file=sys.stderr)
+    ok = False
+if stats.get("normalize_action", False) is True:
+    print("ERROR: normalize_action=True，旧归一化权重不受支持", file=sys.stderr)
+    ok = False
+if not ok:
+    sys.exit(1)
+print(f"stats ok: action_type=discrete normalize_action=False bins={stats.get('num_action_bins')}")
+print(f"bin table: ${BRUSH_CKPT_DIR}/action_bin_bounds.csv")
+PY
+
+echo "=== 真机三相机离散 ACT PPO：infer+reset 同 02_infer_discrete，replay PPO 同 ppo_draw_triangle_discrete_replay ==="
+echo "mode=${MODE}  RL_DRY_RUN=${RL_DRY_RUN}"
+echo "checkpoint=${BRUSH_CKPT_DIR}/${BRUSH_CKPT_NAME}"
+echo "output=${RL_OUTPUT_DIR}"
+echo "task=${BRUSH_TASK_NAME}, task_id=${INFER_TASK_ID}"
+echo "cameras=${INFER_CAMERA_NAMES}（pool=pool0，paper_aruco=paper）"
+echo "decode=${INFER_DISCRETE_DECODE}, temperature=${INFER_DISCRETE_TEMPERATURE}"
+echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP)"
+echo "PPO replay: total=${RL_TOTAL_TIMESTEPS} buffer=${RL_REPLAY_BUFFER_SIZE} warmup=${RL_REPLAY_WARMUP_STEPS} batch=${RL_TRAIN_BATCH_SIZE} train/cycle=${RL_TRAIN_STEPS_PER_CYCLE} collect/cycle=${RL_COLLECT_STEPS_PER_CYCLE} lr=${RL_LR}"
+echo "键盘优先于当前一步策略：↑=+Z、↓=-Z，单次 ${RL_KEYBOARD_Z_STEP_M}m（默认 5mm）；该步不发推理动作，下一步恢复推理；有方向键的宏步 reward=${RL_KEYBOARD_PENALTY}，否则 0（q=急停）"
+echo "auto_reset: Z∈[${INFER_RESET_LIFT_Z_MIN_M},${INFER_RESET_LIFT_Z_MAX_M}]m XY≤${INFER_RESET_XY_JITTER_M}m"
+echo "prompt_reset=${RL_PROMPT_RESET}（1=每轮结束后 Enter/c/q，与 infer auto_loop 相同）"
+echo "infer 窗口约 12 秒后自动开始 PPO 采集+更新"
+
+exec "${LAUNCHER}" "${MODE}"
