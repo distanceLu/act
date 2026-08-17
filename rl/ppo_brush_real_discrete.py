@@ -4,10 +4,16 @@
 Infer / reset I/O matches ``RUN_BRUSH/02_infer_discrete.sh``:
   three cameras (pool, pool1, paper_aruco), ZMQ observation/target,
   physical per-dim bins, delta TCP, infer-reset.
-PPO replay / GAE / clipped loss matches ``rl/ppo_draw_triangle_discrete_replay.py``.
+PPO replay / clipped loss matches ``rl/ppo_draw_triangle_discrete_replay.py``.
+
+Replan is inference-limited (``--replan_interval 0``): the policy still
+samples a full chunk, a background thread immediately infers the next chunk
+from the latest observation, and as soon as it is ready the remaining
+unexecuted steps of the old chunk are discarded. PPO uses only the executed
+prefix (mask). GAE is computed when a full episode ends.
 
 Keyboard (infer 窗口):
-  ↑ / ↓ 控制 TCP Z；该宏步 reward = keyboard_penalty，否则 0。
+    ↑ / ↓ 控制 TCP Z；该宏步 reward = keyboard_penalty，否则 0。
   q 急停本轮并结束训练。
 
 Example (ROS stack already up via 06_rl_real_discrete.sh):
@@ -27,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 from collections import deque
@@ -240,31 +247,183 @@ class ReplayBatch(NamedTuple):
     advantages: torch.Tensor
     returns: torch.Tensor
     old_values: torch.Tensor
+    executed_len: torch.Tensor
+
+
+class SampledChunk:
+    """One ACT sample: decision-time obs + full chunk; only a prefix may be executed."""
+
+    def __init__(
+        self,
+        qpos: torch.Tensor,
+        image: torch.Tensor,
+        action: torch.Tensor,
+        logprob: torch.Tensor,
+        value: torch.Tensor,
+    ) -> None:
+        self.qpos = qpos
+        self.image = image
+        self.action = action
+        self.logprob = logprob
+        self.value = value
+
+
+class AsyncChunkSampler:
+    """Infer the next chunk on a worker thread while the current prefix is executed."""
+
+    def __init__(
+        self,
+        agent: "BrushDiscreteActorCritic",
+        device: torch.device,
+        chunk_size: int,
+        task_id: torch.Tensor | None,
+        temperature: float,
+        deterministic: bool,
+    ) -> None:
+        self.agent = agent
+        self.device = device
+        self.chunk_size = int(chunk_size)
+        self.task_id = task_id
+        self.temperature = float(temperature)
+        self.deterministic = bool(deterministic)
+        self._cv = threading.Condition()
+        self._pending: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._result: SampledChunk | None = None
+        self._busy = False
+        self._stop = False
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._worker, name="act-chunk-infer", daemon=True)
+        self._thread.start()
+
+    def submit(self, qpos: torch.Tensor, image: torch.Tensor) -> None:
+        with self._cv:
+            self._raise_if_failed()
+            self._pending = (qpos.detach().cpu().contiguous(), image.detach().cpu().contiguous())
+            self._result = None
+            self._cv.notify_all()
+
+    def poll(self) -> SampledChunk | None:
+        with self._cv:
+            self._raise_if_failed()
+            result = self._result
+            self._result = None
+            return result
+
+    def wait(self, timeout_sec: float) -> SampledChunk:
+        deadline = time.monotonic() + float(timeout_sec)
+        with self._cv:
+            while True:
+                self._raise_if_failed()
+                if self._result is not None:
+                    result = self._result
+                    self._result = None
+                    return result
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._raise_if_failed()
+                    raise TimeoutError("等待下一段 ACT chunk 推理超时")
+                self._cv.wait(timeout=remaining)
+
+    def idle(self) -> bool:
+        with self._cv:
+            return (not self._busy) and self._pending is None and self._result is None
+
+    def drain(self, timeout_sec: float = 60.0) -> None:
+        """Drop any in-flight / queued chunk so the next episode does not reuse it."""
+        deadline = time.monotonic() + float(timeout_sec)
+        with self._cv:
+            self._raise_if_failed()
+            self._pending = None
+            while self._busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cv.wait(timeout=remaining)
+            self._result = None
+
+    def close(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        self._thread.join(timeout=5.0)
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise RuntimeError("后台 ACT 推理失败") from self._error
+
+    def _worker(self) -> None:
+        try:
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                index = self.device.index
+                if index is None:
+                    index = torch.cuda.current_device()
+                torch.cuda.set_device(index)
+            while True:
+                with self._cv:
+                    while not self._stop and self._pending is None:
+                        self._cv.wait()
+                    if self._stop:
+                        return
+                    qpos_cpu, image_cpu = self._pending
+                    self._pending = None
+                    self._busy = True
+                qpos = qpos_cpu.to(self.device, non_blocking=False)
+                image = image_cpu.to(self.device, non_blocking=False)
+                with torch.no_grad():
+                    action, logprob, _, value = evaluate_action_elements(
+                        self.agent,
+                        qpos.unsqueeze(0),
+                        image.unsqueeze(0),
+                        action=None,
+                        action_horizon=self.chunk_size,
+                        task_id=self.task_id,
+                        temperature=self.temperature,
+                        deterministic=self.deterministic,
+                    )
+                result = SampledChunk(
+                    qpos=qpos.detach().clone(),
+                    image=image.detach().clone(),
+                    action=action.squeeze(0).detach().clone(),
+                    logprob=logprob.squeeze(0).detach().clone(),
+                    value=value.flatten()[0].detach().clone(),
+                )
+                with self._cv:
+                    if self._pending is None:
+                        self._result = result
+                    self._busy = False
+                    self._cv.notify_all()
+        except BaseException as exc:
+            with self._cv:
+                self._error = exc
+                self._busy = False
+                self._cv.notify_all()
 
 
 class BrushPPOReplayBuffer:
-    """FIFO replay of macro transitions; same layout as DrawTrianglePPOReplayBuffer."""
+    """FIFO replay of macro transitions; actions padded to chunk_size, loss uses executed_len."""
 
     def __init__(
         self,
         buffer_size: int,
         qpos_dim: int,
         image_shape: tuple[int, ...],
-        replan_interval: int,
+        chunk_size: int,
         action_dim: int,
         device: torch.device,
     ):
         self.buffer_size = int(buffer_size)
+        self.chunk_size = int(chunk_size)
         self.device = device
         self.pos = 0
         self.full = False
         self.qpos = np.zeros((buffer_size, qpos_dim), dtype=np.float32)
         self.images = np.zeros((buffer_size, *image_shape), dtype=np.uint8)
-        self.actions = np.zeros((buffer_size, replan_interval, action_dim), dtype=np.float32)
-        self.old_logprobs = np.zeros((buffer_size, replan_interval, action_dim), dtype=np.float32)
+        self.actions = np.zeros((buffer_size, chunk_size, action_dim), dtype=np.float32)
+        self.old_logprobs = np.zeros((buffer_size, chunk_size, action_dim), dtype=np.float32)
         self.advantages = np.zeros((buffer_size,), dtype=np.float32)
         self.returns = np.zeros((buffer_size,), dtype=np.float32)
         self.old_values = np.zeros((buffer_size,), dtype=np.float32)
+        self.executed_len = np.zeros((buffer_size,), dtype=np.int64)
 
     def size(self) -> int:
         return self.buffer_size if self.full else self.pos
@@ -278,6 +437,7 @@ class BrushPPOReplayBuffer:
         advantages: torch.Tensor,
         returns: torch.Tensor,
         old_values: torch.Tensor,
+        executed_len: torch.Tensor,
     ) -> None:
         batch_size = int(qpos.shape[0])
         qpos_np = qpos.detach().cpu().numpy().astype(np.float32)
@@ -287,6 +447,7 @@ class BrushPPOReplayBuffer:
         advantages_np = advantages.detach().cpu().numpy().astype(np.float32)
         returns_np = returns.detach().cpu().numpy().astype(np.float32)
         values_np = old_values.detach().cpu().numpy().astype(np.float32)
+        executed_np = executed_len.detach().cpu().numpy().astype(np.int64)
         for i in range(batch_size):
             self.qpos[self.pos] = qpos_np[i]
             self.images[self.pos] = image_np[i]
@@ -295,6 +456,7 @@ class BrushPPOReplayBuffer:
             self.advantages[self.pos] = advantages_np[i]
             self.returns[self.pos] = returns_np[i]
             self.old_values[self.pos] = values_np[i]
+            self.executed_len[self.pos] = int(executed_np[i])
             self.pos += 1
             if self.pos == self.buffer_size:
                 self.full = True
@@ -312,6 +474,7 @@ class BrushPPOReplayBuffer:
             advantages=torch.as_tensor(self.advantages[batch_inds], device=self.device),
             returns=torch.as_tensor(self.returns[batch_inds], device=self.device),
             old_values=torch.as_tensor(self.old_values[batch_inds], device=self.device),
+            executed_len=torch.as_tensor(self.executed_len[batch_inds], device=self.device),
         )
 
 
@@ -326,8 +489,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--task_id", type=int, default=0)
     parser.add_argument("--chunk_size", type=int, default=50)
-    parser.add_argument("--replan_interval", type=int, default=0, help="0 = use chunk_size")
-    parser.add_argument("--max_timesteps", type=int, default=150)
+    parser.add_argument(
+        "--replan_interval",
+        type=int,
+        default=0,
+        help="0=推理就绪即切换(不定长前缀)；>0 时还限制单 chunk 最多执行这么多步",
+    )
+    parser.add_argument("--max_timesteps", type=int, default=300)
     parser.add_argument("--kl_weight", type=int, default=10)
     parser.add_argument("--hidden_dim", type=int, default=512)
     parser.add_argument("--dim_feedforward", type=int, default=3200)
@@ -350,12 +518,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image_height", type=int, default=256)
     parser.add_argument("--record_targets_csv", default="/tmp/ppo_brush_real_discrete.csv")
 
-    parser.add_argument("--total_timesteps", type=int, default=120, help="PPO macro steps")
-    parser.add_argument("--replay_buffer_size", type=int, default=128)
-    parser.add_argument("--replay_warmup_steps", type=int, default=12)
+    parser.add_argument(
+        "--total_episodes",
+        type=int,
+        default=12,
+        help="stop after this many complete episodes (warmup included)",
+    )
+    parser.add_argument(
+        "--total_timesteps",
+        type=int,
+        default=3600,
+        help="safety cap on PPO macro steps (worst case = total_episodes * max_timesteps)",
+    )
+    parser.add_argument("--replay_buffer_size", type=int, default=1200)
+    parser.add_argument("--replay_warmup_episodes", type=int, default=4)
     parser.add_argument("--train_batch_size", type=int, default=12)
     parser.add_argument("--train_steps_per_cycle", type=int, default=4)
-    parser.add_argument("--collect_steps_per_cycle", type=int, default=4)
+    parser.add_argument("--collect_episodes_per_cycle", type=int, default=1)
     parser.add_argument("--learning_rate", type=float, default=1e-6)
     parser.add_argument("--anneal_lr", action="store_true", default=True)
     parser.add_argument("--no_anneal_lr", action="store_true")
@@ -614,17 +793,17 @@ def main() -> int:
     apply_bool_flags(args)
     if args.replay_buffer_size < args.train_batch_size:
         raise ValueError("--replay_buffer_size must be >= --train_batch_size")
-    if args.replay_warmup_steps < args.train_batch_size:
-        raise ValueError("--replay_warmup_steps must be >= --train_batch_size")
+    if args.replay_warmup_episodes <= 0:
+        raise ValueError("--replay_warmup_episodes must be positive")
     if args.train_steps_per_cycle <= 0:
         raise ValueError("--train_steps_per_cycle must be positive")
-    if args.collect_steps_per_cycle <= 0:
-        raise ValueError("--collect_steps_per_cycle must be positive")
-    if args.total_timesteps <= args.replay_warmup_steps:
-        raise ValueError("--total_timesteps must be > --replay_warmup_steps")
+    if args.collect_episodes_per_cycle <= 0:
+        raise ValueError("--collect_episodes_per_cycle must be positive")
+    if args.total_episodes <= args.replay_warmup_episodes:
+        raise ValueError("--total_episodes must be > --replay_warmup_episodes")
 
     estimated_optimizer_steps = ceil(
-        (args.total_timesteps - args.replay_warmup_steps) / args.collect_steps_per_cycle
+        (args.total_episodes - args.replay_warmup_episodes) / args.collect_episodes_per_cycle
     ) * args.train_steps_per_cycle
 
     infer_args = to_infer_args(args)
@@ -642,9 +821,25 @@ def main() -> int:
     camera_names = meta["camera_names"]
     state_dim = int(meta["state_dim"])
     chunk_size = int(meta["policy_config"]["num_queries"])
-    replan_interval = int(args.replan_interval or chunk_size)
-    if replan_interval > chunk_size:
-        raise ValueError(f"--replan_interval ({replan_interval}) > chunk_size ({chunk_size})")
+    max_execute = int(args.replan_interval) if int(args.replan_interval) > 0 else chunk_size
+    if max_execute > chunk_size:
+        raise ValueError(f"--replan_interval ({max_execute}) > chunk_size ({chunk_size})")
+    min_buffer = int(args.replay_warmup_episodes) * int(args.max_timesteps)
+    if args.replay_buffer_size < min_buffer:
+        print(
+            f"WARNING: replay_buffer_size={args.replay_buffer_size} < "
+            f"warmup_episodes*max_timesteps={min_buffer}，"
+            f"已把 buffer 扩到 {min_buffer} 以免 4 轮 warmup 被 FIFO 冲掉"
+        )
+        args.replay_buffer_size = min_buffer
+    min_macro_budget = int(args.total_episodes) * int(args.max_timesteps)
+    if args.total_timesteps < min_macro_budget:
+        print(
+            f"WARNING: total_timesteps={args.total_timesteps} < "
+            f"total_episodes*max_timesteps={min_macro_budget}（k=1 最坏），"
+            f"已把宏步上限改到 {min_macro_budget}，否则 warmup 可能填不满"
+        )
+        args.total_timesteps = min_macro_budget
     if infer_args.action_type != "discrete":
         raise RuntimeError(f"需要 discrete 权重，当前 action_type={infer_args.action_type!r}")
     expected_cams = ["pool", "pool1", "paper_aruco"]
@@ -691,6 +886,14 @@ def main() -> int:
     live_keys = (not args.prompt_reset) and (args.keyboard_stop or args.keyboard_z_step_m != 0)
     keys = StdinControlListener(enabled=live_keys)
     stop_training = False
+    sampler = AsyncChunkSampler(
+        agent,
+        device,
+        chunk_size=chunk_size,
+        task_id=task_id,
+        temperature=args.discrete_temperature,
+        deterministic=(args.discrete_decode == "argmax"),
+    )
 
     try:
         node.wait_for_ready()
@@ -701,10 +904,15 @@ def main() -> int:
         print(f"相机: {camera_names}（对齐 02_infer_discrete：pool=pool0，paper_aruco=paper）")
         print(f"action_mode={action_mode} use_qpos={int(use_qpos)} decode={args.discrete_decode}")
         print(
-            f"PPO replay: total={args.total_timesteps} buffer={args.replay_buffer_size} "
-            f"warmup={args.replay_warmup_steps} batch={args.train_batch_size} "
-            f"train/cycle={args.train_steps_per_cycle} collect/cycle={args.collect_steps_per_cycle} "
-            f"lr={args.learning_rate}"
+            f"PPO replay: total_episodes={args.total_episodes} total_macros={args.total_timesteps} "
+            f"buffer={args.replay_buffer_size} warmup_episodes={args.replay_warmup_episodes} "
+            f"batch={args.train_batch_size} train/cycle={args.train_steps_per_cycle} "
+            f"collect_episodes/cycle={args.collect_episodes_per_cycle} lr={args.learning_rate} "
+            f"max_timesteps={args.max_timesteps}"
+        )
+        print(
+            f"replan: adaptive (新 chunk 就绪即丢弃旧剩余)，chunk={chunk_size} "
+            f"max_execute={max_execute}；GAE 在整轮 episode 结束时计算"
         )
         print(
             f"reset: Z∈[{args.reset_lift_z_min_m},{args.reset_lift_z_max_m}]m "
@@ -730,13 +938,12 @@ def main() -> int:
             node, device, stats, state_dim, use_qpos
         )
         previous_target = current_pose.copy()
-        next_done = torch.zeros((), device=device)
 
         replay_buffer = BrushPPOReplayBuffer(
             args.replay_buffer_size,
             qpos_dim=int(next_qpos.shape[0]),
             image_shape=tuple(next_image.shape),
-            replan_interval=replan_interval,
+            chunk_size=chunk_size,
             action_dim=state_dim,
             device=device,
         )
@@ -786,77 +993,68 @@ def main() -> int:
             publisher.send_target(seq, target, infer_run_id)
             previous_target = target.copy()
 
-        def execute_chunk(action_chunk: np.ndarray) -> tuple[bool, bool, bool]:
-            nonlocal previous_target, seq, episode_internal_len, infer_run_id
-            runtime = {"target_delta_gain_anchor": None}
-            quit_hit = False
-            keyboard_hit = False
-            for i, raw_action in enumerate(action_chunk):
-                dz, kbd, qhit = consume_keys()
-                keyboard_hit = keyboard_hit or kbd
-                if qhit:
-                    quit_hit = True
-                    break
-                if i > 0:
-                    _, _, pose_i = observe()
-                    current = pose_i
-                else:
-                    current = node.latest_pose.copy()
-                if dz != 0.0:
-                    target = current.astype(np.float32).copy()
-                    target[2] += dz
-                    print(
-                        f"[kbd] skip policy this step, Z {dz * 1000:+.1f}mm → z={target[2]:.4f}",
-                        flush=True,
-                    )
-                else:
-                    target = infer.denorm_action_to_target(
-                        raw_action, current, action_mean, action_std, action_mode
-                    )
-                    target = infer.apply_target_delta_gain(target, previous_target, infer_args, runtime)
-                infer.validate_target(previous_target, target, infer_args)
-                pending_reward = float(args.keyboard_penalty) if keyboard_hit else 0.0
-                if args.print_action == "delta":
-                    delta = target.astype(np.float64) - current.astype(np.float64)
-                    delta[3:] = infer.wrap_angle(delta[3:])
-                    pose_text = infer.format_pose(delta.astype(np.float32))
-                    kind = "delta"
-                else:
-                    pose_text = infer.format_pose(target)
-                    kind = "target"
-                skipped = "  skip_policy" if dz != 0.0 else ""
+        def execute_one_step(
+            raw_action: np.ndarray,
+            current: np.ndarray,
+            runtime: dict[str, Any],
+            keyboard_hit: bool,
+        ) -> tuple[bool, bool, bool]:
+            nonlocal previous_target, seq, episode_internal_len
+            dz, kbd, qhit = consume_keys()
+            keyboard_hit = keyboard_hit or kbd
+            if qhit:
+                return False, keyboard_hit, True
+            if dz != 0.0:
+                target = current.astype(np.float32).copy()
+                target[2] += dz
                 print(
-                    f"[{episode_internal_len + 1:04d}/{args.max_timesteps}] {kind} {pose_text}  "
-                    f"reward={pending_reward:.3f}{skipped}",
+                    f"[kbd] skip policy this step, Z {dz * 1000:+.1f}mm → z={target[2]:.4f}",
                     flush=True,
                 )
-                send_target(target)
-                episode_internal_len += 1
-                if args.sleep_sec > 0:
-                    deadline = time.monotonic() + float(args.sleep_sec)
-                    while time.monotonic() < deadline:
-                        extra_dz, extra_kbd, extra_q = consume_keys()
-                        keyboard_hit = keyboard_hit or extra_kbd
-                        if extra_q:
-                            quit_hit = True
-                            break
-                        if extra_dz != 0.0:
-                            nudged = previous_target.copy()
-                            nudged[2] += extra_dz
-                            infer.validate_target(previous_target, nudged, infer_args)
-                            print(
-                                f"[kbd] skip remaining sleep, Z {extra_dz * 1000:+.1f}mm → z={nudged[2]:.4f}  "
-                                f"reward={float(args.keyboard_penalty):.3f}",
-                                flush=True,
-                            )
-                            send_target(nudged)
-                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-                    if quit_hit:
+            else:
+                target = infer.denorm_action_to_target(
+                    raw_action, current, action_mean, action_std, action_mode
+                )
+                target = infer.apply_target_delta_gain(target, previous_target, infer_args, runtime)
+            infer.validate_target(previous_target, target, infer_args)
+            pending_reward = float(args.keyboard_penalty) if keyboard_hit else 0.0
+            if args.print_action == "delta":
+                delta = target.astype(np.float64) - current.astype(np.float64)
+                delta[3:] = infer.wrap_angle(delta[3:])
+                pose_text = infer.format_pose(delta.astype(np.float32))
+                kind = "delta"
+            else:
+                pose_text = infer.format_pose(target)
+                kind = "target"
+            skipped = "  skip_policy" if dz != 0.0 else ""
+            print(
+                f"[{episode_internal_len + 1:04d}/{args.max_timesteps}] {kind} {pose_text}  "
+                f"reward={pending_reward:.3f}{skipped}",
+                flush=True,
+            )
+            send_target(target)
+            episode_internal_len += 1
+            quit_hit = False
+            if args.sleep_sec > 0:
+                deadline = time.monotonic() + float(args.sleep_sec)
+                while time.monotonic() < deadline:
+                    extra_dz, extra_kbd, extra_q = consume_keys()
+                    keyboard_hit = keyboard_hit or extra_kbd
+                    if extra_q:
+                        quit_hit = True
                         break
-                if episode_internal_len >= args.max_timesteps:
-                    break
-            done = episode_internal_len >= args.max_timesteps
-            return done, quit_hit, keyboard_hit
+                    if extra_dz != 0.0:
+                        nudged = previous_target.copy()
+                        nudged[2] += extra_dz
+                        infer.validate_target(previous_target, nudged, infer_args)
+                        print(
+                            f"[kbd] skip remaining sleep, Z {extra_dz * 1000:+.1f}mm → z={nudged[2]:.4f}  "
+                            f"reward={float(args.keyboard_penalty):.3f}",
+                            flush=True,
+                        )
+                        send_target(nudged)
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            return True, keyboard_hit, quit_hit
 
         def finish_episode(quit_hit: bool) -> None:
             nonlocal previous_target, next_qpos, next_image
@@ -893,6 +1091,7 @@ def main() -> int:
             if not stop_training:
                 next_qpos, next_image, pose = observe()
                 previous_target = pose.copy()
+            sampler.drain(args.observation_timeout_sec)
             episode_id += 1
             episode_return = 0.0
             episode_macro_len = 0
@@ -900,106 +1099,164 @@ def main() -> int:
             infer_run_id = int(time.time() * 1000)
             seq = 0
 
-        def collect_rollout(num_steps: int) -> int:
-            nonlocal global_step, next_qpos, next_image, next_done, previous_target
+        def commit_episode_gae(
+            ep_qpos: list[torch.Tensor],
+            ep_images: list[torch.Tensor],
+            ep_actions: list[torch.Tensor],
+            ep_logprobs: list[torch.Tensor],
+            ep_rewards: list[float],
+            ep_values: list[torch.Tensor],
+            ep_executed: list[int],
+        ) -> int:
+            n = len(ep_rewards)
+            if n <= 0:
+                return 0
+            rewards_t = torch.tensor(ep_rewards, device=device, dtype=torch.float32)
+            values_t = torch.stack(ep_values)
+            advantages = torch.zeros_like(rewards_t)
+            lastgaelam = torch.zeros((), device=device)
+            for t in reversed(range(n)):
+                if t == n - 1:
+                    nextnonterminal = 0.0
+                    nextvalues = torch.zeros((), device=device)
+                else:
+                    nextnonterminal = 1.0
+                    nextvalues = values_t[t + 1]
+                delta = rewards_t[t] + args.gamma * nextvalues * nextnonterminal - values_t[t]
+                lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
+                advantages[t] = lastgaelam
+            returns = advantages + values_t
+            replay_buffer.add_batch(
+                torch.stack(ep_qpos),
+                torch.stack(ep_images),
+                torch.stack(ep_actions),
+                torch.stack(ep_logprobs),
+                advantages,
+                returns,
+                values_t,
+                torch.tensor(ep_executed, device=device, dtype=torch.int64),
+            )
+            if writer is not None:
+                writer.add_scalar("charts/replay_buffer_size", replay_buffer.size(), global_step)
+                writer.add_scalar("charts/episode_executed_len_mean", float(np.mean(ep_executed)), global_step)
+            print(
+                f"[GAE] episode macros={n} executed_len mean={float(np.mean(ep_executed)):.2f} "
+                f"min={min(ep_executed)} max={max(ep_executed)}",
+                flush=True,
+            )
+            return n
+
+        def collect_one_episode() -> int:
+            nonlocal global_step, next_qpos, next_image, previous_target
             nonlocal episode_return, episode_macro_len, stop_training
 
-            rollout_qpos = []
-            rollout_images = []
-            rollout_actions = []
-            rollout_logprobs = []
-            rollout_rewards = []
-            rollout_dones = []
-            rollout_values = []
+            ep_qpos: list[torch.Tensor] = []
+            ep_images: list[torch.Tensor] = []
+            ep_actions: list[torch.Tensor] = []
+            ep_logprobs: list[torch.Tensor] = []
+            ep_rewards: list[float] = []
+            ep_values: list[torch.Tensor] = []
+            ep_executed: list[int] = []
 
-            collected = 0
-            for _step in range(num_steps):
-                if stop_training:
-                    break
-                global_step += 1
-                collected += 1
-                rollout_qpos.append(next_qpos.clone())
-                rollout_images.append(next_image.clone())
-                rollout_dones.append(next_done.clone())
+            current_chunk = None
+            sampler.drain(args.observation_timeout_sec)
+            sampler.submit(next_qpos, next_image)
+            current_chunk = sampler.wait(args.observation_timeout_sec)
+            next_chunk: SampledChunk | None = None
+            infer_submitted = False
+            quit_hit = False
+            done = False
+            current_pose = node.latest_pose.copy()
 
-                with torch.no_grad():
-                    action, logprob_elem, _, value = evaluate_action_elements(
-                        agent,
-                        next_qpos.unsqueeze(0),
-                        next_image.unsqueeze(0),
-                        action=None,
-                        action_horizon=replan_interval,
-                        task_id=task_id,
-                        temperature=args.discrete_temperature,
-                        deterministic=(args.discrete_decode == "argmax"),
+            while not stop_training and not done and not quit_hit:
+                runtime = {"target_delta_gain_anchor": None}
+                keyboard_hit = False
+                executed_len = 0
+                chunk_np = current_chunk.action.detach().cpu().numpy()
+                max_steps = min(max_execute, int(chunk_np.shape[0]))
+
+                while executed_len < max_steps:
+                    stepped, keyboard_hit, quit_hit = execute_one_step(
+                        chunk_np[executed_len],
+                        current_pose,
+                        runtime,
+                        keyboard_hit,
                     )
-                    rollout_values.append(value.flatten()[0])
-                rollout_actions.append(action.squeeze(0).clone())
-                rollout_logprobs.append(logprob_elem.squeeze(0).clone())
+                    if not stepped:
+                        break
+                    executed_len += 1
+                    done = episode_internal_len >= args.max_timesteps
+                    if quit_hit or done:
+                        break
+                    fresh_qpos, fresh_image, fresh_pose = observe()
+                    current_pose = fresh_pose
+                    if not infer_submitted:
+                        sampler.submit(fresh_qpos, fresh_image)
+                        infer_submitted = True
+                    next_chunk = sampler.poll()
+                    if next_chunk is not None and executed_len >= 1:
+                        leftover = max_steps - executed_len
+                        if leftover > 0 and executed_len > 1:
+                            print(
+                                f"[replan] 新 chunk 就绪，丢弃旧 chunk 剩余 {leftover} 步 "
+                                f"(已执行 {executed_len})",
+                                flush=True,
+                            )
+                        break
 
-                chunk_np = rollout_actions[-1].detach().cpu().numpy()
-                done, quit_hit, keyboard_hit = execute_chunk(chunk_np)
+                if executed_len <= 0:
+                    break
+
+                global_step += 1
                 reward = float(args.keyboard_penalty) if keyboard_hit else 0.0
-                rollout_rewards.append(reward)
                 episode_return += reward
                 episode_macro_len += 1
-                next_done = torch.tensor(float(done or quit_hit), device=device)
+                ep_qpos.append(current_chunk.qpos.detach())
+                ep_images.append(current_chunk.image.detach())
+                ep_actions.append(current_chunk.action.detach())
+                ep_logprobs.append(current_chunk.logprob.detach())
+                ep_rewards.append(reward)
+                ep_values.append(current_chunk.value.detach())
+                ep_executed.append(int(executed_len))
                 if writer is not None:
                     writer.add_scalar("charts/keyboard_hit", float(keyboard_hit), global_step)
                     writer.add_scalar("charts/step_reward", reward, global_step)
+                    writer.add_scalar("charts/executed_len", float(executed_len), global_step)
                 print(
                     f"[REWARD] global_step={global_step}  reward={reward:.3f}  "
-                    f"keyboard={int(keyboard_hit)}  episode_return={episode_return:.3f}  "
+                    f"keyboard={int(keyboard_hit)}  executed_len={executed_len}  "
+                    f"episode_return={episode_return:.3f}  "
                     f"episode={episode_id} macro={episode_macro_len}",
                     flush=True,
                 )
 
-                if done or quit_hit:
-                    finish_episode(quit_hit)
-                else:
-                    next_qpos, next_image, pose = observe()
-                    previous_target = pose.copy()
+                if quit_hit or done:
+                    break
+                if next_chunk is None:
+                    next_chunk = sampler.wait(args.observation_timeout_sec)
+                current_chunk = next_chunk
+                next_qpos = current_chunk.qpos
+                next_image = current_chunk.image
+                next_chunk = None
+                infer_submitted = False
 
-            if collected <= 0:
-                return 0
-
-            with torch.no_grad():
-                next_value = agent.get_value(
-                    next_qpos.unsqueeze(0), next_image.unsqueeze(0), task_id=task_id
-                ).reshape(-1)[0]
-
-            rollout_qpos_t = torch.stack(rollout_qpos)
-            rollout_images_t = torch.stack(rollout_images)
-            rollout_actions_t = torch.stack(rollout_actions)
-            rollout_logprobs_t = torch.stack(rollout_logprobs)
-            rollout_rewards_t = torch.tensor(rollout_rewards, device=device, dtype=torch.float32)
-            rollout_dones_t = torch.stack(rollout_dones)
-            rollout_values_t = torch.stack(rollout_values)
-            advantages = torch.zeros_like(rollout_rewards_t)
-            lastgaelam = torch.zeros((), device=device)
-            for t in reversed(range(collected)):
-                if t == collected - 1:
-                    nextnonterminal = 1.0 - next_done
-                    nextvalues = next_value
-                else:
-                    nextnonterminal = 1.0 - rollout_dones_t[t + 1]
-                    nextvalues = rollout_values_t[t + 1]
-                delta = rollout_rewards_t[t] + args.gamma * nextvalues * nextnonterminal - rollout_values_t[t]
-                lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
-                advantages[t] = lastgaelam
-            returns = advantages + rollout_values_t
-            replay_buffer.add_batch(
-                rollout_qpos_t,
-                rollout_images_t,
-                rollout_actions_t,
-                rollout_logprobs_t,
-                advantages,
-                returns,
-                rollout_values_t,
+            committed = commit_episode_gae(
+                ep_qpos, ep_images, ep_actions, ep_logprobs, ep_rewards, ep_values, ep_executed
             )
-            if writer is not None:
-                writer.add_scalar("charts/replay_buffer_size", replay_buffer.size(), global_step)
-            return collected
+            finish_episode(quit_hit)
+            return committed
+
+        def collect_episodes(n_episodes: int) -> int:
+            collected_eps = 0
+            for _ in range(int(n_episodes)):
+                if stop_training:
+                    break
+                collect_one_episode()
+                collected_eps += 1
+            return collected_eps
+
+        def budget_reached() -> bool:
+            return latest_episode_count >= args.total_episodes or global_step >= args.total_timesteps
 
         def train_replay_batch(cycle: int, cycle_train_step: int) -> bool:
             nonlocal optimizer_step, pg_loss, v_loss, entropy_loss, old_approx_kl, approx_kl
@@ -1016,16 +1273,21 @@ def main() -> int:
                 data.qpos,
                 data.images,
                 action=data.actions,
-                action_horizon=replan_interval,
+                action_horizon=chunk_size,
                 task_id=task_mb,
                 temperature=args.discrete_temperature,
             )
             logratio = newlogprob_elem - data.old_logprobs
             ratio = logratio.exp()
+            step_idx = torch.arange(chunk_size, device=device).view(1, -1, 1)
+            mask = (step_idx < data.executed_len.view(-1, 1, 1)).to(dtype=ratio.dtype)
+            mask = mask.expand_as(ratio)
+            valid = mask.sum().clamp_min(1.0)
             with torch.no_grad():
-                old_approx_kl = (-logratio).mean()
-                approx_kl = ((ratio - 1) - logratio).mean()
-                clipfrac = ((ratio - 1.0).abs() > args.clip_coef).float().mean().item()
+                old_approx_kl = ((-logratio) * mask).sum() / valid
+                approx_kl = (((ratio - 1) - logratio) * mask).sum() / valid
+                clipfrac = (((ratio - 1.0).abs() > args.clip_coef).float() * mask).sum() / valid
+                clipfrac = float(clipfrac.item())
 
             skip_update = args.target_kl is not None and approx_kl.item() > args.target_kl
             if skip_update:
@@ -1045,7 +1307,7 @@ def main() -> int:
             adv = mb_advantages.unsqueeze(1).unsqueeze(2)
             pg_loss1 = -adv * ratio
             pg_loss2 = -adv * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
-            pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+            pg_loss = (torch.max(pg_loss1, pg_loss2) * mask).sum() / valid
 
             newvalue = newvalue.view(-1)
             if args.clip_vloss:
@@ -1060,7 +1322,7 @@ def main() -> int:
             else:
                 v_loss = 0.5 * ((newvalue - data.returns) ** 2).mean()
 
-            entropy_loss = entropy_elem.mean()
+            entropy_loss = (entropy_elem * mask).sum() / valid
             loss = pg_loss - args.ent_coef * entropy_loss + args.vf_coef * v_loss
             optimizer.zero_grad()
             loss.backward()
@@ -1111,20 +1373,25 @@ def main() -> int:
             return True
 
         cycle = 0
-        print(f"warming up replay buffer with {args.replay_warmup_steps} macro steps")
-        collect_rollout(args.replay_warmup_steps)
-        while global_step < args.total_timesteps and not stop_training:
-            cycle += 1
+        print(
+            f"warming up {args.replay_warmup_episodes} complete episodes "
+            f"(max_timesteps={args.max_timesteps}/ep, then PPO updates)"
+        )
+        collect_episodes(args.replay_warmup_episodes)
+        while not stop_training:
             if replay_buffer.size() >= args.train_batch_size:
+                cycle += 1
                 for cycle_train_step in range(1, args.train_steps_per_cycle + 1):
                     train_replay_batch(cycle, cycle_train_step)
             else:
-                print(f"[warn] replay_size={replay_buffer.size()} < batch={args.train_batch_size}，跳过本轮更新")
-            steps_to_collect = min(args.collect_steps_per_cycle, args.total_timesteps - global_step)
-            if steps_to_collect > 0 and not stop_training:
-                collect_rollout(steps_to_collect)
+                print(
+                    f"[warn] replay_size={replay_buffer.size()} < batch={args.train_batch_size}，跳过本轮更新"
+                )
             sps = int(global_step / max(1e-6, time.time() - start_time))
-            print(f"cycle={cycle} SPS={sps} global_step={global_step}/{args.total_timesteps}")
+            print(
+                f"cycle={cycle} SPS={sps} global_step={global_step}/{args.total_timesteps} "
+                f"episodes={latest_episode_count}/{args.total_episodes}"
+            )
             if writer is not None:
                 writer.add_scalar("charts/SPS", sps, global_step)
             if cycle % max(1, args.save_every) == 0:
@@ -1135,6 +1402,13 @@ def main() -> int:
                     global_step,
                     {"cycle": cycle, "episode_id": episode_id},
                 )
+            if budget_reached():
+                print(
+                    f"budget reached: episodes={latest_episode_count}/{args.total_episodes} "
+                    f"macros={global_step}/{args.total_timesteps}"
+                )
+                break
+            collect_episodes(args.collect_episodes_per_cycle)
 
         save_checkpoints(
             agent,
@@ -1145,6 +1419,7 @@ def main() -> int:
         )
         return 0
     finally:
+        sampler.close()
         keys.close()
         publisher.close()
         node.shutdown()

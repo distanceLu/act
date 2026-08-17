@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 真机离散 ACT 的 PPO 更新入口（由 RUN_BRUSH/06_rl_real_discrete.sh 在 infer 窗口调用）。
 # 观测/动作/reset 与 02_infer_discrete.sh 一致；PPO replay 与 ppo_draw_triangle_discrete_replay.py 一致。
+# replan_interval=0：后台推理就绪即切换 chunk，只用已执行前缀算 PPO；GAE 在 episode 结束时计算。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,7 +24,7 @@ CMD=(
   --task_id "${INFER_TASK_ID:-0}"
   --chunk_size "${INFER_CHUNK_SIZE:-50}"
   --replan_interval "${RL_REPLAN_INTERVAL:-0}"
-  --max_timesteps "${INFER_MAX_TIMESTEPS:-150}"
+  --max_timesteps "${INFER_MAX_TIMESTEPS:-300}"
   --discrete_decode "${INFER_DISCRETE_DECODE:-sample}"
   --discrete_temperature "${INFER_DISCRETE_TEMPERATURE:-1.0}"
   --observation_timeout_sec "${INFER_OBSERVATION_TIMEOUT_SEC:-60}"
@@ -32,12 +33,13 @@ CMD=(
   --max_amplified_step_m "${INFER_MAX_AMPLIFIED_STEP:-0.01}"
   --print_action "${INFER_PRINT_ACTION:-delta}"
   --record_targets_csv "${INFER_RECORD_CSV:-/tmp/ppo_brush_real_discrete.csv}"
-  --total_timesteps "${RL_TOTAL_TIMESTEPS:-120}"
-  --replay_buffer_size "${RL_REPLAY_BUFFER_SIZE:-128}"
-  --replay_warmup_steps "${RL_REPLAY_WARMUP_STEPS:-12}"
+  --total_episodes "${RL_TOTAL_EPISODES:-12}"
+  --total_timesteps "${RL_TOTAL_TIMESTEPS:-3600}"
+  --replay_buffer_size "${RL_REPLAY_BUFFER_SIZE:-1200}"
+  --replay_warmup_episodes "${RL_REPLAY_WARMUP_EPISODES:-4}"
   --train_batch_size "${RL_TRAIN_BATCH_SIZE:-12}"
   --train_steps_per_cycle "${RL_TRAIN_STEPS_PER_CYCLE:-4}"
-  --collect_steps_per_cycle "${RL_COLLECT_STEPS_PER_CYCLE:-4}"
+  --collect_episodes_per_cycle "${RL_COLLECT_EPISODES_PER_CYCLE:-1}"
   --learning_rate "${RL_LR:-1e-6}"
   --reset_lift_z_min_m "${INFER_RESET_LIFT_Z_MIN_M:-0.05}"
   --reset_lift_z_max_m "${INFER_RESET_LIFT_Z_MAX_M:-0.10}"
