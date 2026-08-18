@@ -104,7 +104,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--out_dir",
-        default="/tmp/offline_eval_traj_vs_gt",
+        default="/data/lcx_workspace/outputs/eval/offline_eval_traj_vs_gt",
         help="Write summary.json / per_step.csv / per_episode.csv",
     )
     return parser.parse_args()

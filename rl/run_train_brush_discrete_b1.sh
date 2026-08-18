@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
-CKPT_DIR="/media/shugen/LcxDisk/checkpoint/brush_policy_3cam_task0_46_discrete_b1"
+CKPT_DIR="/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_task0_46_discrete_b1"
 mkdir -p "${CKPT_DIR}"
 
 : "${CUDA_VISIBLE_DEVICES:=0}"

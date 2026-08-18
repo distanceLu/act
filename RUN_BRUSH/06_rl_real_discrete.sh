@@ -6,7 +6,7 @@
 set -euo pipefail
 
 MODE="${1:-dry-run}"
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 ACT_ROOT="${ROOT}/act"
 
@@ -37,7 +37,7 @@ export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-
 export PAPER_CAMERA_HZ="20.0"
 export PAPER_CAMERA_ZOOM="2.25"
 export INFER_RECORD_IMAGES="1"
-export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/yanjie/data_collect}"
+export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/lcx_workspace/outputs/data_collect}"
 export INFER_RECORD_CSV="/tmp/ppo_brush_real_discrete.csv"
 
 export INFER_AUTO_START="1"
@@ -50,7 +50,8 @@ export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
 export INFER_KEYBOARD_STOP="1"
 
 # ======================== PPO 超参（真机规模，可改） ========================
-export RL_OUTPUT_DIR="${RL_OUTPUT_DIR:-${BRUSH_CKPT_DIR}/ppo_real}"
+# 不要默认写到 BRUSH_CKPT_DIR/ppo_real：那是 yanjie 的 checkpoint 树，当前用户通常无写权限。
+export RL_OUTPUT_DIR="${RL_OUTPUT_DIR:-/data/lcx_workspace/outputs/rl/${SESSION}/ppo_real}"
 # 一轮 300 内部步；k=1 时一轮最多 300 个宏步。4 轮 warmup 最坏 1200 条，总预算按 12 轮×300。
 export RL_TOTAL_EPISODES="${RL_TOTAL_EPISODES:-12}"
 export RL_TOTAL_TIMESTEPS="${RL_TOTAL_TIMESTEPS:-3600}"

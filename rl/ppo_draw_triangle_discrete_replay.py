@@ -420,7 +420,7 @@ def main(args: Args) -> None:
     ) * args.train_steps_per_cycle
 
     run_name = f"{args.env_id}__{args.exp_name}__{args.seed}__{int(time.time())}"
-    output_dir = Path(args.output_dir or Path(args.ckpt_dir) / "ppo_finetune_discrete_replay")
+    output_dir = Path(args.output_dir or "/data/lcx_workspace/outputs/rl/draw_triangle_discrete/ppo_finetune_discrete_replay")
     run_dir = output_dir / "runs" / run_name
 
     if args.track:

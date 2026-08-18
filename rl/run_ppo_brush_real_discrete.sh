@@ -12,7 +12,7 @@ conda activate aloha
 CKPT_DIR="${BRUSH_CKPT_DIR:?BRUSH_CKPT_DIR is required}"
 CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
 TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta}"
-OUTPUT_DIR="${RL_OUTPUT_DIR:-${CKPT_DIR}/ppo_real}"
+OUTPUT_DIR="${RL_OUTPUT_DIR:-/data/lcx_workspace/outputs/rl/${SESSION:-ppo_brush_real}/ppo_real}"
 
 CMD=(
   python3 rl/ppo_brush_real_discrete.py
@@ -49,6 +49,10 @@ CMD=(
   --keyboard_penalty="${RL_KEYBOARD_PENALTY:--1.0}"
   --ros_domain_id "${ROS_DOMAIN_ID:-9}"
 )
+
+if [[ -n "${AUTO_WELDING_SETUP:-}" ]]; then
+  CMD+=(--auto_welding_setup "${AUTO_WELDING_SETUP}")
+fi
 
 if [[ "${USE_QPOS:-0}" == "1" ]]; then
   CMD+=(--use_qpos)

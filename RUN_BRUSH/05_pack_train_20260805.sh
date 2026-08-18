@@ -4,7 +4,7 @@ set -euo pipefail
 
 MODE="${1:-all}"
 SESSION="${SESSION:-brush_pack_train_20260805}"
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 CONVERT="${ROOT}/act/scripts/convert_brush_2026_08_05_dualpool.sh"
 TRAIN="${ROOT}/act/rl/run_train_brush_discrete_2026_08_05_dualpool_b1.sh"
 

@@ -6,8 +6,8 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
 
 python3 scripts/export_brush_command_delta_csv.py \
-  --raw_dir "${BRUSH_RAW_DIR:-/home/shugen/yanjie/ros2_ws/data_collect}" \
+  --raw_dir "${BRUSH_RAW_DIR:-/data/lcx_workspace/ros2_ws/data_collect}" \
   --session_start "${SESSION_START:-2026-08-05/14-09-53}" \
   --session_end "${SESSION_END:-2026-08-05/14-40-19}" \
-  --also_copy_to "${DELTA_CSV_OUT:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_cmd_delta/delta_csv}" \
+  --also_copy_to "${DELTA_CSV_OUT:-/data/lcx_workspace/outputs/hdf5/2026-08-05_dualpool_cmd_delta/delta_csv}" \
   "$@"

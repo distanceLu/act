@@ -421,7 +421,7 @@ class Args:
     """joint action range around START_ARM_POSE, in radians"""
 
     # Checkpoint arguments
-    ckpt_dir: str = "/media/shugen/LcxDisk/checkpoint/rl"
+    ckpt_dir: str = "/data/lcx_workspace/outputs/checkpoint/rl"
     """directory to save and load checkpoints"""
     load_checkpoint: str = '/media/shugen/LcxDisk/checkpoint/policy_epoch_1000_seed_0.ckpt'
     """path to a checkpoint to load for evaluation or continued training"""

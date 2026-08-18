@@ -14,11 +14,11 @@ Usage examples:
 
   # One session -> robot_state/command_delta.csv
   python3 scripts/export_brush_command_delta_csv.py \\
-    --session_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-08-05/14-17-57
+    --session_dir /data/lcx_workspace/ros2_ws/data_collect/2026-08-05/14-17-57
 
   # All 2026-08-05 sessions
   python3 scripts/export_brush_command_delta_csv.py \\
-    --raw_dir /home/shugen/yanjie/ros2_ws/data_collect \\
+    --raw_dir /data/lcx_workspace/ros2_ws/data_collect \\
     --session_start 2026-08-05/14-09-53 \\
     --session_end 2026-08-05/14-40-19 \\
     --also_copy_to /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_cmd_delta/delta_csv
@@ -68,7 +68,7 @@ def parse_args():
     parser.add_argument("--session_dir", default=None, help="Single session directory")
     parser.add_argument(
         "--raw_dir",
-        default="/home/shugen/yanjie/ros2_ws/data_collect",
+        default="/data/lcx_workspace/ros2_ws/data_collect",
         help="data_collect root (used when --session_dir is omitted)",
     )
     parser.add_argument("--session_start", default="2026-08-05/14-09-53")

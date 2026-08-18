@@ -29,7 +29,7 @@ DEFAULT_RAW_DIR = Path(
     "/media/shugen/LcxDisk/yanjie/act/draw_triangle_raw/DrawTriangle-v1/motionplanning"
 )
 DEFAULT_OUT = Path(
-    "/media/shugen/LcxDisk/yanjie/act/draw_triangle_real_camera_preview.mp4"
+    "/data/lcx_workspace/outputs/eval/draw_triangle_real_camera_preview.mp4"
 )
 DEFAULT_CAMERA_NAMES = "pool,scan_2d,paper_aruco"
 

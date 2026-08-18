@@ -8,7 +8,7 @@ conda activate aloha_ms
 
 CAMERA_NAMES="${CAMERA_NAMES:-base_camera,left_camera,right_camera}"
 DATASET_DIR="${DATASET_DIR:-/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5_multicam}"
-CKPT_DIR="${CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete_multicam}"
+CKPT_DIR="${CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/draw_triangle_discrete_multicam}"
 
 if [[ ! -f "${DATASET_DIR}/episode_0.hdf5" ]]; then
   cat >&2 <<EOF

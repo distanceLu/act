@@ -2,21 +2,21 @@ import pathlib
 
 ### Task parameters
 DATA_DIR = '<put your data dir here>'
-BRUSH_2026_07_21_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect/2026-07-21")
+BRUSH_2026_07_21_RAW_DIR = ("/data/lcx_workspace/ros2_ws/data_collect/2026-07-21")
 BRUSH_2026_07_21_HDF5_DIR = ("/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-07-21_task")
-BRUSH_2026_07_24_27_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_07_24_27_RAW_DIR = ("/data/lcx_workspace/ros2_ws/data_collect")
 BRUSH_2026_07_24_27_HDF5_DIR = (
     "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-07-24_27_dualpool_task"
 )
-BRUSH_2026_08_03_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_03_RAW_DIR = ("/data/lcx_workspace/ros2_ws/data_collect")
 BRUSH_2026_08_03_HDF5_DIR = (
     "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-03_dualpool_task"
 )
-BRUSH_2026_08_04_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_04_RAW_DIR = ("/data/lcx_workspace/ros2_ws/data_collect")
 BRUSH_2026_08_04_HDF5_DIR = (
     "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-04_dualpool_task"
 )
-BRUSH_2026_08_05_RAW_DIR = ("/home/shugen/yanjie/ros2_ws/data_collect")
+BRUSH_2026_08_05_RAW_DIR = ("/data/lcx_workspace/ros2_ws/data_collect")
 BRUSH_2026_08_05_HDF5_DIR = (
     "/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_task"
 )
@@ -29,7 +29,7 @@ BRUSH_2026_08_12_DUALPOOL_PAPER_RAW_DIR = "/data/yanjie/data_collect"
 BRUSH_2026_08_12_DUALPOOL_PAPER_CMD_DELTA_HDF5_DIR = (
     "/data/yanjie/act/brush_hdf5/2026-08-12_dualpool_paper_cmd_delta"
 )
-BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15'
+BRUSH_RAW_DATA_DIR = '/data/lcx_workspace/ros2_ws/data_collect/2026-06-15'
 BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_46'
 DRAW_TRIANGLE_RAW_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/draw_triangle_raw/DrawTriangle-v1/motionplanning'
 DRAW_TRIANGLE_HDF5_DATA_DIR = '/mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5'
@@ -39,8 +39,12 @@ DRAW_TRIANGLE_REALCAM_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/draw_tri
 def count_contiguous_episodes(dataset_dir, default):
     dataset_dir = pathlib.Path(dataset_dir)
     count = 0
-    while (dataset_dir / f'episode_{count}.hdf5').exists():
-        count += 1
+    try:
+        while (dataset_dir / f'episode_{count}.hdf5').exists():
+            count += 1
+    except PermissionError:
+        # Unreadable dirs (e.g. another user's disk) must not fail import.
+        return default
     return count or default
 
 TASK_CONFIGS = {

@@ -1,6 +1,16 @@
 # 毛刷机械臂快捷入口
 
-统一入口目录：`/home/shugen/yanjie/RUN_BRUSH`
+统一入口目录：`/data/lcx_workspace/act/RUN_BRUSH`
+
+本机可写输出统一到 `/data/lcx_workspace/outputs/`：
+
+- `data_collect/` 采集与 infer 录图
+- `eval/` 离线评估
+- `checkpoint/` 新训练权重
+- `hdf5/` 新转的 HDF5
+- `rl/` 真机 PPO
+
+`/data/yanjie` 与 `/media/shugen/LcxDisk` 只用于读取已有数据和权重。
 
 ## 重要安全规则
 
@@ -20,7 +30,7 @@ center → Y max → Y min → center → X max → X min → center → Z max �
 默认离边界内缩 20mm，避免 z_min 贴桌面。先 dry-run，再真机逐步确认。
 
 ```bash
-cd /home/shugen/yanjie/act/RUN_BRUSH
+cd /data/lcx_workspace/act/RUN_BRUSH
 ./01_safety_box_loop.sh dry-run
 ./01_safety_box_loop.sh run
 ```
@@ -36,7 +46,7 @@ INSET_MM=30 ./01_safety_box_loop.sh dry-run
 先确认 `welding_collect` 已正常停止。
 
 ```bash
-cd /home/shugen/yanjie/RUN_BRUSH
+cd /data/lcx_workspace/act/RUN_BRUSH
 ./02_infer_best.sh dry-run
 ```
 
@@ -74,8 +84,8 @@ pose, pool, pool1, scan_2d, paper_aruco
 新目录重训：
 
 ```bash
-cd /home/shugen/yanjie/RUN_BRUSH
-BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_03_rerun \
+cd /data/lcx_workspace/act/RUN_BRUSH
+BRUSH_CKPT_DIR=/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_03_rerun \
   ./03_train_discrete.sh
 ```
 
@@ -83,15 +93,15 @@ BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_03_rer
 
 ```bash
 tmux new -s brush_train_rerun
-cd /home/shugen/yanjie/RUN_BRUSH
-BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_03_rerun \
+cd /data/lcx_workspace/act/RUN_BRUSH
+BRUSH_CKPT_DIR=/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_03_rerun \
   ./03_train_discrete.sh
 ```
 
 ## 4. TensorBoard
 
 ```bash
-cd /home/shugen/yanjie/RUN_BRUSH
+cd /data/lcx_workspace/act/RUN_BRUSH
 ./04_tensorboard.sh
 ```
 
@@ -102,7 +112,7 @@ cd /home/shugen/yanjie/RUN_BRUSH
 数据范围：`2026-08-04/15-28-14` ～ `2026-08-04/15-52-41`，共 10 条、task_id 0。
 
 ```bash
-cd /home/shugen/yanjie/RUN_BRUSH
+cd /data/lcx_workspace/act/RUN_BRUSH
 ./05_pack_train_20260804.sh all
 ./05_pack_train_20260804.sh status
 ./05_pack_train_20260804.sh attach
@@ -110,8 +120,8 @@ cd /home/shugen/yanjie/RUN_BRUSH
 
 输出：
 
-- HDF5：`/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-04_dualpool_task`
-- 权重：`/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_04_dualpool_discrete_b1`
+- HDF5：`/data/lcx_workspace/outputs/hdf5/2026-08-04_dualpool_task`
+- 权重：`/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_04_dualpool_discrete_b1`
 
 ## 6. 2026-08-05 数据一键打包并训练
 
@@ -119,7 +129,7 @@ cd /home/shugen/yanjie/RUN_BRUSH
 最小改动路径：仍用 `tool_pose.csv` 的 `next_tcp_pose`（与 08-04 相同）；`robot_command_state.csv` 暂不进 HDF5。
 
 ```bash
-cd /home/shugen/yanjie/RUN_BRUSH
+cd /data/lcx_workspace/act/RUN_BRUSH
 # 建议先停采集，避免磁盘/GPU 抢占
 ./05_pack_train_20260805.sh all
 ./05_pack_train_20260805.sh status
@@ -135,6 +145,6 @@ cd /home/shugen/yanjie/RUN_BRUSH
 
 输出：
 
-- HDF5：`/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_task`
-- 权重：`/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_dualpool_discrete_b1`
+- HDF5：`/data/lcx_workspace/outputs/hdf5/2026-08-05_dualpool_task`
+- 权重：`/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_05_dualpool_discrete_b1`
 - TensorBoard：权重目录下的 `tensorboard/`

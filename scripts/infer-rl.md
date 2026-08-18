@@ -27,7 +27,7 @@ HDF5 数据集（外置硬盘）：
 如需切换权重目录，统一使用环境变量：
 
 ```bash
-export BRUSH_CKPT_DIR=/home/shugen/yanjie/act/scripts/__pycache__/brush_policy
+export BRUSH_CKPT_DIR=/data/lcx_workspace/act/scripts/__pycache__/brush_policy
 # 或指向硬盘绝对路径
 export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
 ```
@@ -41,7 +41,7 @@ export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
 ### A.1 一键采集训练数据
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh
+/data/lcx_workspace/ros2_ws/scripts/collect_data.sh
 ```
 
 进入 tmux `session` 窗口，看到 `>>>` 后：
@@ -55,7 +55,7 @@ r    # 多轮自动采集（例如连续 10 条）
 每轮数据保存到：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
+/data/lcx_workspace/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
   camera_pool/           熔池图
   camera_3d_2d/          3D 无激光 2D 图
   camera_paper_aruco/    纸面相机图
@@ -77,11 +77,11 @@ export ROS_DOMAIN_ID=9
 ### A.2 原始数据转 ACT HDF5
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-06-23 \
   --out_dir /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23 \
   --overwrite
 ```
@@ -109,7 +109,7 @@ python3 scripts/convert_brush_data_to_act_hdf5.py \
 编辑 `act/constants.py`：
 
 ```python
-BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-23'
+BRUSH_RAW_DATA_DIR = '/data/lcx_workspace/ros2_ws/data_collect/2026-06-23'
 BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23'
 
 'brush_tool_pose_2026_06_15': {
@@ -126,7 +126,7 @@ BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23'
 默认使用三目权重软链接 `scripts/__pycache__/brush_policy_3cam`（指向外置硬盘）：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 bash scripts/run_train_brush.sh
@@ -155,7 +155,7 @@ train_val_*.png
 ### A.5 训练后前向测试
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 bash scripts/run_test_forward_brush.sh
@@ -169,14 +169,14 @@ bash scripts/run_test_forward_brush.sh
 
 ```bash
 ln -sfn /media/shugen/LcxDisk/checkpoint/brush_policy_3cam \
-  /home/shugen/yanjie/act/scripts/__pycache__/brush_policy_3cam
+  /data/lcx_workspace/act/scripts/__pycache__/brush_policy_3cam
 ```
 
 旧版双目标模型：
 
 ```bash
 ln -sfn /media/shugen/LcxDisk/checkpoint/brush_policy \
-  /home/shugen/yanjie/act/scripts/__pycache__/brush_policy
+  /data/lcx_workspace/act/scripts/__pycache__/brush_policy
 ```
 
 ---
@@ -204,13 +204,13 @@ ROS2 节点和 ACT infer 分开运行，避免 Python 版本冲突
 **先 dry-run 验证链路（机械臂不动）：**
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh dry-run
+/data/lcx_workspace/ros2_ws/scripts/run_infer_3cam.sh dry-run
 ```
 
 **正式执行（机械臂会动）：**
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh
+/data/lcx_workspace/ros2_ws/scripts/run_infer_3cam.sh
 ```
 
 tmux 会话 `brush_infer_3cam` 包含窗口：
@@ -237,13 +237,13 @@ Ctrl+B 然后 W      切换窗口
 重新进入：
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh attach
+/data/lcx_workspace/ros2_ws/scripts/run_infer_3cam.sh attach
 ```
 
 停止全部：
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh kill
+/data/lcx_workspace/ros2_ws/scripts/run_infer_3cam.sh kill
 ```
 
 常用环境变量（按需覆盖）：
@@ -258,7 +258,7 @@ PAPER_CAMERA_DEVICE=/dev/video0 \
 PAPER_CAMERA_HZ=15.0 \
 SAFETY_MAX_STEP_M=0.15 \
 INFER_RECORD_CSV=/tmp/infer_3cam.csv \
-  /home/shugen/yanjie/ros2_ws/scripts/run_infer_3cam.sh
+  /data/lcx_workspace/ros2_ws/scripts/run_infer_3cam.sh
 ```
 
 注意事项：
@@ -341,7 +341,7 @@ conda deactivate
 若希望先确认机械臂能在安全区内运动，可**只启动机器人驱动**后跑巡检（不需要相机、bridge、infer）：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source install/local_setup.bash
@@ -373,7 +373,7 @@ python3 scripts/workspace_safety.py run-inspection \
 新开 ROS2 终端：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -385,7 +385,7 @@ ros2 run welding_runtime robot_driver_bridge_node --ros-args -p robot_type:=duco
 另开终端检查：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -420,7 +420,7 @@ source install/local_setup.bash
 新开 ROS2 终端：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -443,7 +443,7 @@ Capture2D image published
 新开 ROS2 终端：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -463,7 +463,7 @@ pool camera node ready
 新开 ROS2 终端：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -505,7 +505,7 @@ MISSING_OBSERVATION: pose
 新开 ROS2 终端：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -534,7 +534,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
 新开 ACT 终端：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 # 默认加载 scripts/__pycache__/brush_policy_3cam（三目权重软链接）
@@ -561,7 +561,7 @@ PAPER_ARUCO_COLLECT=0 bash scripts/run_infer_brush_robot.sh ...
 如果只是想旁路记录纸面相机图像，而不让 bridge 使用纸面相机，才保持默认采集开启。旁路采集结果按训练数据格式保存到：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
+/data/lcx_workspace/ros2_ws/data_collect/YYYY-MM-DD/HH-MM-SS/
   camera_paper_aruco/        原始纸张相机图像
   paper_state/
     paper_aruco_pose.csv     每张图对应的检测状态
@@ -605,7 +605,7 @@ rejected=0
 确认 dry-run 正常后，停止 dry-run 安全盒子，重新启动不带 `--dry-run` 的安全盒子：
 
 ```bash
-cd /home/shugen/yanjie/ros2_ws
+cd /data/lcx_workspace/ros2_ws
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
@@ -628,7 +628,7 @@ python3 scripts/workspace_safety.py serve-zmq-filter \
 第一次正式执行建议 `--max_timesteps 10`；确认方向与幅度合理后，再用下面这条较长运行：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
@@ -726,7 +726,7 @@ bridge 终端：observed 含 pose, pool, scan_2d, paper_aruco
 **一次性抓取 ZMQ 三路图：**
 
 ```bash
-cd /home/shugen/yanjie/act && conda activate aloha
+cd /data/lcx_workspace/act && conda activate aloha
 python3 - <<'PY'
 import zmq, cv2, numpy as np
 s = zmq.Context().socket(zmq.REQ)
@@ -808,7 +808,7 @@ rejected = 0
 conda deactivate
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
-source /home/shugen/yanjie/ros2_ws/install/local_setup.bash
+source /data/lcx_workspace/ros2_ws/install/local_setup.bash
 ```
 
 ### `MISSING_OBSERVATION: pose`
@@ -828,7 +828,7 @@ ros2 service list | grep mov_jog
 export ROS_DOMAIN_ID=9
 source /opt/ros/jazzy/setup.bash
 source /home/shugen/Documents/auto_welding/install/local_setup.bash
-source /home/shugen/yanjie/ros2_ws/install/local_setup.bash
+source /data/lcx_workspace/ros2_ws/install/local_setup.bash
 ```
 
 ```bash
@@ -840,8 +840,8 @@ ros2 service call /capture_2d std_srvs/srv/Trigger {}
 若服务成功但采集时 `3d_2d=0`，与训练采集是同一类问题：重启相机栈后重试：
 
 ```bash
-/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh kill
-/home/shugen/yanjie/ros2_ws/scripts/collect_data.sh
+/data/lcx_workspace/ros2_ws/scripts/collect_data.sh kill
+/data/lcx_workspace/ros2_ws/scripts/collect_data.sh
 ```
 
 `robot_observation_bridge.py` 必须使用：

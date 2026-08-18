@@ -6,11 +6,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TASK_MAP="${TASK_MAP:-/home/shugen/yanjie/ros2_ws/data_collect/task_map.json}"
+TASK_MAP="${TASK_MAP:-/data/lcx_workspace/ros2_ws/data_collect/task_map.json}"
 BASE_HDF5="${BASE_HDF5:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-25_task}"
-STAGING_ROOT="${STAGING_ROOT:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/_staging_0629_0701}"
-PLAN_A_DIR="${PLAN_A_DIR:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/merged_plan_a_90}"
-PLAN_B_DIR="${PLAN_B_DIR:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_plan_b_31}"
+STAGING_ROOT="${STAGING_ROOT:-/data/lcx_workspace/outputs/hdf5/_staging_0629_0701}"
+PLAN_A_DIR="${PLAN_A_DIR:-/data/lcx_workspace/outputs/hdf5/merged_plan_a_90}"
+PLAN_B_DIR="${PLAN_B_DIR:-/data/lcx_workspace/outputs/hdf5/task0_only_plan_b_31}"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
@@ -21,13 +21,13 @@ echo "=== [1/5] 转换 2026-06-29 / 2026-07-01 ==="
 mkdir -p "${STAGING_ROOT}"
 
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-29 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-06-29 \
   --out_dir "${STAGING_ROOT}/2026-06-29" \
   --task_map "${TASK_MAP}" \
   --overwrite
 
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-07-01 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-07-01 \
   --out_dir "${STAGING_ROOT}/2026-07-01" \
   --task_map "${TASK_MAP}" \
   --overwrite
@@ -127,9 +127,9 @@ for name, path in [
     print(f"{name}: num_episodes={meta['num_episodes']}, task0={task0}, dir={path}")
 PY
 
-echo "=== [5/5] 同步 task_map 到外置盘 ==="
-mkdir -p /media/shugen/LcxDisk/yanjie/data_collect
-cp "${TASK_MAP}" /media/shugen/LcxDisk/yanjie/data_collect/task_map.json
+echo "=== [5/5] 同步 task_map ==="
+mkdir -p /data/lcx_workspace/outputs/data_collect
+cp "${TASK_MAP}" /data/lcx_workspace/outputs/data_collect/task_map.json
 
 echo ""
 echo "完成。训练命令："

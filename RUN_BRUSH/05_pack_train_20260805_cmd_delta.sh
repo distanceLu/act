@@ -4,9 +4,9 @@ set -euo pipefail
 
 MODE="${1:-all}"
 SESSION="${SESSION:-brush_pack_train_20260805_cmd_delta}"
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 CONVERT="${ROOT}/act/scripts/convert_brush_2026_08_05_cmd_delta.sh"
-TRAIN="${ROOT}/RUN_BRUSH/03_train_discrete.sh"
+TRAIN="${ROOT}/act/RUN_BRUSH/03_train_discrete.sh"
 
 case "${MODE}" in
   all)
@@ -52,8 +52,8 @@ tmux set-option -t "${SESSION}" history-limit 100000 >/dev/null
 
 echo "已启动 tmux 流水线：${SESSION}"
 echo "模式：${MODE}"
-echo "HDF5: /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_cmd_delta"
-echo "权重: /media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1"
+echo "HDF5: /data/lcx_workspace/outputs/hdf5/2026-08-05_dualpool_cmd_delta"
+echo "权重: /data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1"
 echo "查看进度：$0 status"
 echo "进入会话：$0 attach"
 echo "注意: 该权重推理时必须 target = current_pose + delta"

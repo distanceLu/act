@@ -8,8 +8,8 @@ cd "$(dirname "$0")/.."
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
 
-RAW_DIR="${BRUSH_RAW_DIR:-/home/shugen/yanjie/ros2_ws/data_collect}"
-OUT_DIR="${BRUSH_HDF5_OUT:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-03_dualpool_task}"
+RAW_DIR="${BRUSH_RAW_DIR:-/data/lcx_workspace/ros2_ws/data_collect}"
+OUT_DIR="${BRUSH_HDF5_OUT:-/data/lcx_workspace/outputs/hdf5/2026-08-03_dualpool_task}"
 SESSION_START="${SESSION_START:-2026-08-03/15-22-27}"
 SESSION_END="${SESSION_END:-2026-08-03/17-49-49}"
 

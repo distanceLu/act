@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 export BRUSH_HDF5_DATA_DIR="${BRUSH_HDF5_DATA_DIR:-/media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_plan_b_31}"
-export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy_3cam_plan_b_task0_31_v2}"
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_plan_b_task0_31_v2}"
 export BRUSH_NUM_EPISODES="${BRUSH_NUM_EPISODES:-31}"
 
 mkdir -p "${BRUSH_CKPT_DIR}"

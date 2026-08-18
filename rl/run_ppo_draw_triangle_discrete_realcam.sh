@@ -9,7 +9,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
 CKPT_DIR="${CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete_realcam}"
-OUTPUT_DIR="${OUTPUT_DIR:-${CKPT_DIR}/ppo_finetune}"
+OUTPUT_DIR="${OUTPUT_DIR:-/data/lcx_workspace/outputs/rl/draw_triangle_discrete_realcam}"
 CKPT_NAME="${CKPT_NAME:-policy_best.ckpt}"
 
 if [[ ! -f "${CKPT_DIR}/${CKPT_NAME}" ]]; then

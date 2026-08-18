@@ -16,7 +16,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha
 
 RAW_DIR="${BRUSH_RAW_DIR:-/data/yanjie/data_collect}"
-OUT_DIR="${BRUSH_HDF5_OUT:-/data/yanjie/act/brush_hdf5/2026-08-12_dualpool_paper_cmd_delta}"
+OUT_DIR="${BRUSH_HDF5_OUT:-/data/lcx_workspace/outputs/hdf5/2026-08-12_dualpool_paper_cmd_delta}"
 SESSION_START="${SESSION_START:-2026-08-13/00-00-00}"
 SESSION_END="${SESSION_END:-2099-12-31/23-59-59}"
 # 若设置 EXPECTED_EPISODES，则校验数量；默认不强制（便于边采边转）

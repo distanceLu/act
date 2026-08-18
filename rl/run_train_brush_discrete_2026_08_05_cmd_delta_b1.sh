@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
-CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1_perdim}"
+CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_05_cmd_delta_discrete_b1_perdim}"
 ACTION_BIN_TABLE="${ACTION_BIN_TABLE:-}"
 mkdir -p "${CKPT_DIR}"
 

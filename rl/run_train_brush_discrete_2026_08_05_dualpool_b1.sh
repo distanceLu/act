@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
-CKPT_DIR="${BRUSH_CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/brush_policy_4cam_2026_08_05_dualpool_discrete_b1}"
+CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_4cam_2026_08_05_dualpool_discrete_b1}"
 mkdir -p "${CKPT_DIR}"
 
 if [[ -f "${CKPT_DIR}/policy_best.ckpt" && "${ALLOW_OVERWRITE:-0}" != "1" ]]; then

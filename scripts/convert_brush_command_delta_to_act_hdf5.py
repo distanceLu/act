@@ -64,12 +64,12 @@ def parse_args():
     )
     parser.add_argument(
         "--raw_dir",
-        default="/home/shugen/yanjie/ros2_ws/data_collect",
+        default="/data/lcx_workspace/ros2_ws/data_collect",
         help="data_collect root or single-day directory",
     )
     parser.add_argument(
         "--out_dir",
-        default="/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-08-05_dualpool_cmd_delta",
+        default="/data/lcx_workspace/outputs/hdf5/2026-08-05_dualpool_cmd_delta",
         help="Output ACT HDF5 directory",
     )
     parser.add_argument("--session_start", default="2026-08-05/14-09-53")

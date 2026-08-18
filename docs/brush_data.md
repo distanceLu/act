@@ -1,6 +1,6 @@
 # data_collect 到 ACT/ALOHA HDF5 数据说明
 
-本文档基于本地数据目录 `/home/shugen/yanjie/ros2_ws/data_collect` 的实际文件检查结果编写，用于后续编写 `constants.py`、预处理脚本、`Dataset/Dataloader` 和校验脚本。
+本文档基于本地数据目录 `/data/lcx_workspace/ros2_ws/data_collect` 的实际文件检查结果编写，用于后续编写 `constants.py`、预处理脚本、`Dataset/Dataloader` 和校验脚本。
 
 重点结论：
 
@@ -18,7 +18,7 @@
 OSS bucket：gpu-ai
 OSS endpoint：未在本地文件中发现，待确认
 OSS 路径前缀：oss://gpu-ai/lcx/brush_pen/data_collect/
-本地建议下载路径：/home/shugen/yanjie/ros2_ws/data_collect
+本地建议下载路径：/data/lcx_workspace/ros2_ws/data_collect
 总 episode 数：24
 每个 episode 是否独立文件：当前不是；每个 episode 是一个独立目录
 文件命名规则：YYYY-MM-DD/HH-MM-SS/
@@ -31,7 +31,7 @@ OSS 路径前缀：oss://gpu-ai/lcx/brush_pen/data_collect/
 
 ```text
 task_name: brush_tool_pose_2026_06_15
-dataset_dir: /home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15
+dataset_dir: /data/lcx_workspace/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15
 num_episodes: 24
 episode_len: 不固定；建议转换时以每个 HDF5 的实际 T 为准，训练端用 padding
 camera_names:
@@ -42,8 +42,8 @@ camera_names:
 当前原始目录大小：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect: 7.7G
-/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15: 7.7G
+/data/lcx_workspace/ros2_ws/data_collect: 7.7G
+/data/lcx_workspace/ros2_ws/data_collect/2026-06-15: 7.7G
 ```
 
 ## 2. 当前原始文件结构
@@ -51,7 +51,7 @@ camera_names:
 当前一个真实 session 的结构如下：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15/19-49-26/
+/data/lcx_workspace/ros2_ws/data_collect/2026-06-15/19-49-26/
   camera_pool/
     71366530114.000001.jpg
     ...
@@ -132,7 +132,7 @@ camera_3d_2d -> /observations/images/scan_2d
 所有原始 session 都位于：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15/
+/data/lcx_workspace/ros2_ws/data_collect/2026-06-15/
 ```
 
 逐 session 统计：
@@ -355,13 +355,13 @@ scripts/convert_data_collect_to_act_hdf5.py
 输入：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect/2026-06-15/
+/data/lcx_workspace/ros2_ws/data_collect/2026-06-15/
 ```
 
 输出：
 
 ```text
-/home/shugen/yanjie/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15/
+/data/lcx_workspace/ros2_ws/data_collect_act_hdf5/brush_tool_pose_2026_06_15/
   episode_0.hdf5
   episode_1.hdf5
   ...
@@ -460,7 +460,7 @@ is_pad:      (chunk_size 或 episode_len,)
 从现有 `scripts/readme.md` 可确认上传命令：
 
 ```bash
-ossutil sync /home/shugen/yanjie/ros2_ws/data_collect oss://gpu-ai/lcx/brush_pen/data_collect/
+ossutil sync /data/lcx_workspace/ros2_ws/data_collect oss://gpu-ai/lcx/brush_pen/data_collect/
 ```
 
 已知：
@@ -482,7 +482,7 @@ endpoint: 未记录，需 OSS 配置或账号确认
 建议下载命令模板：
 
 ```bash
-ossutil sync oss://gpu-ai/lcx/brush_pen/data_collect/ /home/shugen/yanjie/ros2_ws/data_collect/
+ossutil sync oss://gpu-ai/lcx/brush_pen/data_collect/ /data/lcx_workspace/ros2_ws/data_collect/
 ```
 
 ## 14. 最小样例
@@ -514,8 +514,8 @@ timestamp,x,y,z,rx,ry,rz
 示例图像：
 
 ```text
-pool:    /home/shugen/yanjie/ros2_ws/data_collect/2026-06-15/19-49-26/camera_pool/71366530114.000001.jpg
-scan_2d: /home/shugen/yanjie/ros2_ws/data_collect/2026-06-15/19-49-26/camera_3d_2d/71366861003.000001.jpg
+pool:    /data/lcx_workspace/ros2_ws/data_collect/2026-06-15/19-49-26/camera_pool/71366530114.000001.jpg
+scan_2d: /data/lcx_workspace/ros2_ws/data_collect/2026-06-15/19-49-26/camera_3d_2d/71366861003.000001.jpg
 ```
 
 ## 15. 剩余待确认清单

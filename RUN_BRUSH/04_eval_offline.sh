@@ -8,9 +8,10 @@
 #   EPISODE_IDS=3 bash RUN_BRUSH/04_eval_offline.sh
 #   EVAL_ALL=1 bash RUN_BRUSH/04_eval_offline.sh          # all episodes, no step print
 #   BRUSH_CKPT_NAME=policy_epoch_500_seed_0.ckpt bash RUN_BRUSH/04_eval_offline.sh
+#   OFFLINE_EVAL_OUT=/tmp/my_eval bash RUN_BRUSH/04_eval_offline.sh
 set -euo pipefail
 
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 cd "${ROOT}/act"
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
@@ -19,7 +20,8 @@ conda activate aloha_ms
 TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta}"
 CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260812_161300}"
 CKPT_NAME="${BRUSH_CKPT_NAME:-policy_best.ckpt}"
-OUT_DIR="${OFFLINE_EVAL_OUT:-/data/yanjie/offline_eval_cmd_delta_perdim}"
+# 不要默认写到 /data/yanjie：当前用户通常无写权限。
+OUT_DIR="${OFFLINE_EVAL_OUT:-/data/lcx_workspace/outputs/eval/offline_eval_cmd_delta_perdim}"
 MAX_EPISODES="${MAX_EPISODES:-}"
 EPISODE_IDS="${EPISODE_IDS:-}"
 STRIDE="${STRIDE:-1}"

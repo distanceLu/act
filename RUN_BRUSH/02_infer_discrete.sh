@@ -7,7 +7,7 @@
 set -euo pipefail
 
 MODE="${1:-dry-run}"
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 
 # ======================== 可直接修改的推理参数 ========================
@@ -39,7 +39,7 @@ export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-
 export PAPER_CAMERA_HZ="20.0"
 export PAPER_CAMERA_ZOOM="2.25"
 export INFER_RECORD_IMAGES="1"
-export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/yanjie/data_collect}"
+export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/lcx_workspace/outputs/data_collect}"
 export INFER_RECORD_CSV="/tmp/infer_3cam_20260812_cmd_delta_perdim.csv"
 
 export INFER_AUTO_START="1"

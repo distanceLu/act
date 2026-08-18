@@ -1,6 +1,6 @@
 # ACT 连续/离散动作的模仿学习与强化学习训练说明
 
-本文档说明本仓库中如何运行 **连续动作** 和 **离散动作** 的 ACT 模仿学习（SFT/BC）以及 PPO 强化学习微调。以下命令默认在 `/home/shugen/yanjie/act` 目录下执行。
+本文档说明本仓库中如何运行 **连续动作** 和 **离散动作** 的 ACT 模仿学习（SFT/BC）以及 PPO 强化学习微调。以下命令默认在 `/data/lcx_workspace/act` 目录下执行。
 
 ## 0. 基本概念
 
@@ -46,7 +46,7 @@ conda activate aloha_ms
 建议训练前进入项目目录：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 ```
 
 ---
@@ -106,7 +106,7 @@ ls /mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5/episode_
 推荐直接使用封装脚本：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 bash scripts/run_train_brush.sh
 ```
 
@@ -167,7 +167,7 @@ train_val_loss_seed_0.png
 使用：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 bash rl/run_train_draw_triangle.sh
 ```
 
@@ -209,7 +209,7 @@ python3 imitate_episodes.py \
 推荐使用封装脚本：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 bash rl/run_train_draw_triangle_discrete.sh
 ```
 
@@ -247,7 +247,7 @@ python3 imitate_episodes.py \
 旧的单相机任务不变；多视角需要先把 ManiSkill 原始 `trajectory.h5` 重新渲染成包含多路图像的 ACT HDF5：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 
 python3 rl/convert_draw_triangle_trajectory_to_act_hdf5.py \
@@ -390,7 +390,7 @@ rl/ppo_draw_triangle.py
 示例：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 
 CUDA_VISIBLE_DEVICES=0 python rl/ppo_draw_triangle.py \
@@ -439,7 +439,7 @@ rl/ppo_draw_triangle_discrete.py
 示例：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 
 CUDA_VISIBLE_DEVICES=2 python rl/ppo_draw_triangle_discrete.py \
@@ -479,7 +479,7 @@ rl/ppo_draw_triangle_discrete_replay.py
 示例：
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 
 CUDA_VISIBLE_DEVICES=2 python rl/ppo_draw_triangle_discrete_replay.py \
@@ -617,7 +617,7 @@ HDF5 数据
 ### 毛笔连续模仿学习
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam_task0_46_v3
 bash scripts/run_train_brush.sh
 ```
@@ -625,21 +625,21 @@ bash scripts/run_train_brush.sh
 ### DrawTriangle 连续模仿学习
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 bash rl/run_train_draw_triangle.sh
 ```
 
 ### DrawTriangle 离散模仿学习
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 bash rl/run_train_draw_triangle_discrete.sh
 ```
 
 ### DrawTriangle 连续 PPO
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 CUDA_VISIBLE_DEVICES=0 python rl/ppo_draw_triangle.py \
   --ckpt-dir /mnt/data/lcx/act/ckpt/draw_triangle \
@@ -656,7 +656,7 @@ CUDA_VISIBLE_DEVICES=0 python rl/ppo_draw_triangle.py \
 ### DrawTriangle 离散 PPO replay
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha_ms
 CUDA_VISIBLE_DEVICES=2 python rl/ppo_draw_triangle_discrete_replay.py \
   --ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete \

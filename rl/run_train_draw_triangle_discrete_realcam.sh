@@ -8,7 +8,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
 DATASET_DIR="${DATASET_DIR:-/media/shugen/LcxDisk/yanjie/act/draw_triangle_hdf5_realcam}"
-CKPT_DIR="${CKPT_DIR:-/media/shugen/LcxDisk/checkpoint/draw_triangle_discrete_realcam}"
+CKPT_DIR="${CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/draw_triangle_discrete_realcam}"
 
 if [[ ! -f "${DATASET_DIR}/episode_0.hdf5" ]]; then
   echo "Dataset not found: ${DATASET_DIR}/episode_0.hdf5" >&2

@@ -57,6 +57,19 @@ for path in (REPO_ROOT, SCRIPTS_DIR, ROS2_SCRIPTS):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+
+def default_auto_welding_setup() -> str:
+    env = str(os.environ.get("AUTO_WELDING_SETUP", "")).strip()
+    candidates = [
+        Path(env) if env else None,
+        Path.home() / "Documents/auto_welding/install/local_setup.bash",
+        Path("/home/shugen/Documents/auto_welding/install/local_setup.bash"),
+    ]
+    for path in candidates:
+        if path is not None and path.is_file():
+            return str(path)
+    return str(Path.home() / "Documents/auto_welding/install/local_setup.bash")
+
 import infer_brush_robot as infer  # noqa: E402
 from policy import decode_discrete_bin_indices  # noqa: E402
 from utils import resolve_action_denorm_stats  # noqa: E402
@@ -563,7 +576,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ros2_ws", default=str(WORKSPACE_ROOT / "ros2_ws"))
     parser.add_argument(
         "--auto_welding_setup",
-        default=str(Path.home() / "Documents/auto_welding/install/local_setup.bash"),
+        default=default_auto_welding_setup(),
     )
     parser.add_argument(
         "--training_config",
@@ -684,6 +697,11 @@ def run_infer_reset(args: argparse.Namespace) -> int:
         parts.append("source /opt/ros/jazzy/setup.bash")
     if auto_welding.is_file():
         parts.append(f"source '{auto_welding}'")
+    else:
+        print(
+            f"[reset] 找不到 auto_welding overlay: {auto_welding}；"
+            "请 export AUTO_WELDING_SETUP=/home/shugen/Documents/auto_welding/install/local_setup.bash"
+        )
     if setup.is_file():
         parts.append(f"source '{setup}'")
     parts.append(f"cd '{ros2_ws}'")
@@ -725,8 +743,27 @@ def copy_infer_sidecar_files(ckpt_dir: Path, output_dir: Path) -> None:
     for name in ("dataset_stats.pkl", "action_bin_bounds.csv"):
         src = ckpt_dir / name
         dst = output_dir / name
-        if src.is_file() and src.resolve() != dst.resolve():
+        if not src.is_file() or src.resolve() == dst.resolve():
+            continue
+        try:
             shutil.copy2(src, dst)
+        except PermissionError:
+            print(f"[warn] 无法写入 {dst}（权限不足），跳过 sidecar 复制")
+
+
+def ensure_writable_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    probe = path / ".write_test"
+    try:
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise PermissionError(
+            f"无法写入 output_dir={path}：{exc}\n"
+            "请设置 RL_OUTPUT_DIR 到当前用户可写目录，例如 "
+            "/data/lcx_workspace/act/outputs/ppo_real"
+        ) from exc
+    return path
 
 
 def save_checkpoints(
@@ -866,9 +903,8 @@ def main() -> int:
     agent.eval()
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
-    output_dir = Path(args.output_dir or (Path(args.ckpt_dir) / "ppo_real"))
+    output_dir = ensure_writable_dir(Path(args.output_dir or "/data/lcx_workspace/outputs/rl/ppo_brush_real/ppo_real"))
     copy_infer_sidecar_files(Path(args.ckpt_dir), output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "args.json").open("w", encoding="utf-8") as f:
         json.dump(vars(args), f, indent=2, sort_keys=True, default=str)
     if args.resume:

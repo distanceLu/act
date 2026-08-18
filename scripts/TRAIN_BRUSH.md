@@ -10,12 +10,12 @@
 
 | 用途 | 路径 |
 | --- | --- |
-| 原始采集（软链接，真实数据在外置盘） | `/home/shugen/yanjie/ros2_ws/data_collect/YYYY-MM-DD/` |
+| 原始采集（软链接，真实数据在外置盘） | `/data/lcx_workspace/ros2_ws/data_collect/YYYY-MM-DD/` |
 | 外置盘真实路径（等价） | `/media/shugen/LcxDisk/yanjie/data_collect/YYYY-MM-DD/` |
 | HDF5 输出 | `/media/shugen/LcxDisk/yanjie/act/brush_hdf5/YYYY-MM-DD/` |
 | 训练权重 | `/media/shugen/LcxDisk/checkpoint/brush_policy_3cam/` |
 
-`data_collect` 若已软链接到外置盘，程序写 `/home/shugen/yanjie/ros2_ws/data_collect/...` 即等于写移动硬盘。
+`data_collect` 若已软链接到外置盘，程序写 `/data/lcx_workspace/ros2_ws/data_collect/...` 即等于写移动硬盘。
 
 ---
 
@@ -24,7 +24,7 @@
 以 `2026-06-23` 为例，列出该日全部 session：
 
 ```bash
-ls -1 /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23
+ls -1 /data/lcx_workspace/ros2_ws/data_collect/2026-06-23
 ```
 
 每个子目录 `HH-MM-SS/` 对应一条轨迹，应包含：
@@ -44,11 +44,11 @@ session_meta.json
 ## 2. 转换全部轨迹为 HDF5
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-06-23 \
   --out_dir /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23 \
   --overwrite
 ```
@@ -82,7 +82,7 @@ column -t -s, /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23/quality_rep
 
 ```bash
 mkdir -p /media/shugen/LcxDisk/yanjie/data_collect_bad/2026-06-23
-mv /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23/17-xx-xx \
+mv /data/lcx_workspace/ros2_ws/data_collect/2026-06-23/17-xx-xx \
    /media/shugen/LcxDisk/yanjie/data_collect_bad/2026-06-23/
 # 再执行第 2 步转换命令
 ```
@@ -98,7 +98,7 @@ python3 scripts/convert_brush_data_to_act_hdf5.py \
 
 ```bash
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-06-23 \
   --out_dir /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23 \
   --start_episode 12
 ```
@@ -110,7 +110,7 @@ python3 scripts/convert_brush_data_to_act_hdf5.py \
 编辑 [`act/constants.py`](../constants.py)：
 
 ```python
-BRUSH_RAW_DATA_DIR = '/home/shugen/yanjie/ros2_ws/data_collect/2026-06-23'
+BRUSH_RAW_DATA_DIR = '/data/lcx_workspace/ros2_ws/data_collect/2026-06-23'
 BRUSH_HDF5_DATA_DIR = '/media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23'
 
 'brush_tool_pose_2026_06_15': {
@@ -136,7 +136,7 @@ python3 -c "import json; m=json.load(open('/media/shugen/LcxDisk/yanjie/act/brus
 ## 5. 启动训练
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 # 可选：指定权重输出目录（默认三目 checkpoint 软链接）
@@ -164,7 +164,7 @@ train_val_*.png
 ## 6. 训练后前向测试
 
 ```bash
-cd /home/shugen/yanjie/act
+cd /data/lcx_workspace/act
 conda activate aloha
 
 export BRUSH_CKPT_DIR=/media/shugen/LcxDisk/checkpoint/brush_policy_3cam
@@ -179,9 +179,9 @@ bash scripts/run_test_forward_brush.sh
 
 ```bash
 # 转换
-cd /home/shugen/yanjie/act && conda activate aloha
+cd /data/lcx_workspace/act && conda activate aloha
 python3 scripts/convert_brush_data_to_act_hdf5.py \
-  --raw_dir /home/shugen/yanjie/ros2_ws/data_collect/2026-06-23 \
+  --raw_dir /data/lcx_workspace/ros2_ws/data_collect/2026-06-23 \
   --out_dir /media/shugen/LcxDisk/yanjie/act/brush_hdf5/2026-06-23 \
   --overwrite
 

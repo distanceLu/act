@@ -23,16 +23,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [ -f "/home/shugen/yanjie/ros2_ws/install/setup.bash" ]; then
+if [ -f "/data/lcx_workspace/ros2_ws/install/setup.bash" ]; then
   set +u
-  source "/home/shugen/yanjie/ros2_ws/install/setup.bash"
+  source "/data/lcx_workspace/ros2_ws/install/setup.bash"
   set -u
 fi
 
 if [ "${PAPER_ARUCO_COLLECT}" != "0" ]; then
   PAPER_ARUCO_DATE="${PAPER_ARUCO_DATE:-$(date +%F)}"
   PAPER_ARUCO_TIME="${PAPER_ARUCO_TIME:-$(date +%H-%M-%S)}"
-  PAPER_ARUCO_SESSION_DIR="${PAPER_ARUCO_SESSION_DIR:-/home/shugen/yanjie/ros2_ws/data_collect/${PAPER_ARUCO_DATE}/${PAPER_ARUCO_TIME}}"
+  PAPER_ARUCO_SESSION_DIR="${PAPER_ARUCO_SESSION_DIR:-/data/lcx_workspace/ros2_ws/data_collect/${PAPER_ARUCO_DATE}/${PAPER_ARUCO_TIME}}"
   PAPER_ARUCO_DEVICE="${PAPER_ARUCO_DEVICE:-/dev/video1}"
   PAPER_ARUCO_HZ="${PAPER_ARUCO_HZ:-2.0}"
   PAPER_ARUCO_WIDTH="${PAPER_ARUCO_WIDTH:-3840}"
@@ -41,7 +41,7 @@ if [ "${PAPER_ARUCO_COLLECT}" != "0" ]; then
 
   mkdir -p "${PAPER_ARUCO_SESSION_DIR}"
   echo "启动纸张 ArUco 相机采集: ${PAPER_ARUCO_SESSION_DIR}"
-  python3 /home/shugen/yanjie/ros2_ws/scripts/paper_aruco_localize.py \
+  python3 /data/lcx_workspace/ros2_ws/scripts/paper_aruco_localize.py \
     --collect \
     --session-dir "${PAPER_ARUCO_SESSION_DIR}" \
     --save-date "${PAPER_ARUCO_DATE}" \

@@ -5,10 +5,10 @@ set -euo pipefail
 MODE="${1:-dry-run}"
 INSET_MM="${INSET_MM:-20}"
 ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-9}"
-ROOT="/home/shugen/yanjie"
+ROOT="/data/lcx_workspace"
 ROS_WS="${ROOT}/ros2_ws"
 WORKSPACE="${ROS_WS}/scripts/workspace_limits.json"
-LOOP_WAYPOINTS="${ROOT}/RUN_BRUSH/workspace_axis_cross.csv"
+LOOP_WAYPOINTS="${ROOT}/act/RUN_BRUSH/workspace_axis_cross.csv"
 PYTHON="/usr/bin/python3"
 
 case "${MODE}" in
