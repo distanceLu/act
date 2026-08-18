@@ -38,11 +38,13 @@ CMD=(
   --replay_buffer_size "${RL_REPLAY_BUFFER_SIZE:-1200}"
   --replay_warmup_episodes "${RL_REPLAY_WARMUP_EPISODES:-4}"
   --train_batch_size "${RL_TRAIN_BATCH_SIZE:-12}"
+  --train_microbatch_size "${RL_TRAIN_MICROBATCH_SIZE:-0}"
+  --episode_record_root "${RL_EPISODE_RECORD_ROOT:-/data/lcx_workspace/outputs/rl_data}"
   --train_steps_per_cycle "${RL_TRAIN_STEPS_PER_CYCLE:-4}"
   --collect_episodes_per_cycle "${RL_COLLECT_EPISODES_PER_CYCLE:-1}"
   --learning_rate "${RL_LR:-1e-6}"
-  --reset_lift_z_min_m "${INFER_RESET_LIFT_Z_MIN_M:-0.05}"
-  --reset_lift_z_max_m "${INFER_RESET_LIFT_Z_MAX_M:-0.10}"
+  --reset_lift_z_min_m "${INFER_RESET_LIFT_Z_MIN_M:-0.04}"
+  --reset_lift_z_max_m "${INFER_RESET_LIFT_Z_MAX_M:-0.06}"
   --reset_xy_jitter_m "${INFER_RESET_XY_JITTER_M:-0.02}"
   --reset_settle_sec "${INFER_RESET_SETTLE_SEC:-2}"
   --keyboard_z_step_m "${RL_KEYBOARD_Z_STEP_M:-0.005}"
@@ -61,6 +63,9 @@ else
 fi
 if [[ "${RL_DRY_RUN:-0}" == "1" ]]; then
   CMD+=(--dry_run)
+fi
+if [[ "${RL_RECORD_WORLD_MODEL:-1}" == "1" ]]; then
+  CMD+=(--record_world_model)
 fi
 if [[ "${RL_PROMPT_RESET:-0}" == "1" ]]; then
   CMD+=(--prompt_reset)

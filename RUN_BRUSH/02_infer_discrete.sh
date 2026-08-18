@@ -47,8 +47,8 @@ export INFER_AUTO_START="1"
 export INFER_PRINT_ACTION="delta"
 # 循环：infer → Enter=抬笔+小XY reset / c=不reset继续 / q=退出
 export INFER_AUTO_LOOP="1"
-export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.05}"  # 抬笔随机 5cm
-export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.10}"  # 抬笔随机 10cm
+export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.04}"  # 抬笔随机 4cm
+export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.06}"  # 抬笔随机 6cm
 export INFER_RESET_XY_JITTER_M="${INFER_RESET_XY_JITTER_M:-0.02}"    # XY≤2cm（硬上限）
 export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
 export INFER_KEYBOARD_STOP="1"   # infer 窗口按 q 急停本轮

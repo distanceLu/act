@@ -366,6 +366,8 @@ class ZmqRobotIO:
         self.camera_names = camera_names
         self.latest_pose: np.ndarray | None = None
         self.latest_images: dict[str, np.ndarray] = {}
+        self.latest_observation_timestamp_us: int | None = None
+        self.record_session_dir: str | None = None
         self.context = zmq.Context.instance()
         self.socket = self.context.socket(zmq.REQ)
         self.socket.setsockopt(zmq.LINGER, 0)
@@ -395,6 +397,12 @@ class ZmqRobotIO:
                 name: image_payload_to_rgb(response["images"][name])
                 for name in self.camera_names
             }
+            timestamp_us = response.get("observation_timestamp_us")
+            if timestamp_us is None:
+                timestamp_us = round(float(response.get("timestamp", time.time())) * 1_000_000)
+            self.latest_observation_timestamp_us = int(timestamp_us)
+            session_dir = response.get("record_session_dir")
+            self.record_session_dir = str(session_dir) if session_dir else None
             return
         raise RuntimeError(f"等待 ZMQ observation 超时: {last_error}")
 

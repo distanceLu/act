@@ -4,6 +4,9 @@ wandb
 outputs
 data
 data_local
+
+# Unused bash scripts kept locally, not used by RUN_BRUSH
+rl/_unused/
 .vscode
 _wandb
 

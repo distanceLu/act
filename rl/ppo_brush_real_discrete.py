@@ -25,6 +25,7 @@ Example (ROS stack already up via 06_rl_real_discrete.sh):
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import random
@@ -71,6 +72,8 @@ def default_auto_welding_setup() -> str:
     return str(Path.home() / "Documents/auto_welding/install/local_setup.bash")
 
 import infer_brush_robot as infer  # noqa: E402
+from episode_data_recorder import EpisodeDataRecorder  # noqa: E402
+from ppo_gradient_accum import accumulated_ppo_update  # noqa: E402
 from policy import decode_discrete_bin_indices  # noqa: E402
 from utils import resolve_action_denorm_stats  # noqa: E402
 from constants import TASK_CONFIGS  # noqa: E402
@@ -281,6 +284,146 @@ class SampledChunk:
         self.value = value
 
 
+class ExecutedStep(NamedTuple):
+    stepped: bool
+    keyboard_hit: bool
+    quit_hit: bool
+    target: np.ndarray | None
+    action_source: str
+
+
+class WorldModelTransitionRecorder:
+    """Write obs/action/next-obs alignment for the bridge-recorded camera frames."""
+
+    def __init__(
+        self,
+        session_dir: Path,
+        camera_names: list[str],
+        action_dim: int,
+        pose_dim: int,
+        metadata: dict[str, Any],
+    ) -> None:
+        self.session_dir = Path(session_dir)
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = self.session_dir / "world_model_transitions.csv"
+        if csv_path.exists():
+            suffix = time.strftime("%Y%m%d_%H%M%S")
+            csv_path = self.session_dir / f"world_model_transitions_{suffix}.csv"
+        self.csv_path = csv_path
+        self.meta_path = csv_path.with_name(f"{csv_path.stem}_meta.json")
+        self.action_dim = int(action_dim)
+        self.pose_dim = int(pose_dim)
+        self._handle = csv_path.open("w", newline="", encoding="utf-8", buffering=1)
+        self._writer = csv.writer(self._handle)
+        self._writer.writerow(
+            [
+                "episode_id",
+                "step_id",
+                "macro_id",
+                "chunk_step",
+                "obs_timestamp_us",
+                "next_obs_timestamp_us",
+                "action_source",
+                "intervention",
+                "reward",
+                "done",
+            ]
+            + [f"action_{i}" for i in range(self.action_dim)]
+            + [f"policy_action_{i}" for i in range(self.action_dim)]
+            + [f"target_{i}" for i in range(self.pose_dim)]
+            + [f"obs_pose_{i}" for i in range(self.pose_dim)]
+            + [f"next_obs_pose_{i}" for i in range(self.pose_dim)]
+        )
+        camera_dirs = {
+            "pool": "camera_pool",
+            "pool1": "camera_pool1",
+            "scan_2d": "camera_3d_2d",
+            "paper_aruco": "camera_paper_aruco",
+        }
+        meta = {
+            "schema_version": 1,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "transition_csv": csv_path.name,
+            "transition_semantics": "obs_t + action_t -> obs_t_plus_1",
+            "action_semantics": (
+                "effective commanded TCP delta from obs_pose to the final target; "
+                "when action_source=keyboard this replaces policy_action for training"
+            ),
+            "policy_action_semantics": (
+                "raw physical action sampled from the discrete ACT chunk; diagnostics only"
+            ),
+            "rotation_delta": "wrapped to [-pi, pi]",
+            "camera_names": list(camera_names),
+            "image_path_templates": {
+                name: (
+                    f"{camera_dirs.get(name, f'camera_{name}')}/"
+                    "{observation_timestamp_us}.*.jpg"
+                )
+                for name in camera_names
+            },
+            "note": (
+                "Each row references the bridge-recorded pre/post observations by timestamp. "
+                "Use action_* as the world-model action. policy_action_* is not executed when overridden."
+            ),
+            **metadata,
+        }
+        self.meta_path.write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _values(value: np.ndarray, size: int) -> list[str]:
+        flat = np.asarray(value, dtype=np.float64).reshape(-1)
+        if flat.size != size:
+            raise ValueError(f"world-model vector size mismatch: expected {size}, got {flat.size}")
+        return [f"{float(item):.9f}" for item in flat]
+
+    def record(
+        self,
+        *,
+        episode_id: int,
+        step_id: int,
+        macro_id: int,
+        chunk_step: int,
+        obs_timestamp_us: int,
+        next_obs_timestamp_us: int,
+        action_source: str,
+        intervention: bool,
+        reward: float,
+        done: bool,
+        action: np.ndarray,
+        policy_action: np.ndarray,
+        target: np.ndarray,
+        obs_pose: np.ndarray,
+        next_obs_pose: np.ndarray,
+    ) -> None:
+        self._writer.writerow(
+            [
+                int(episode_id),
+                int(step_id),
+                int(macro_id),
+                int(chunk_step),
+                int(obs_timestamp_us),
+                int(next_obs_timestamp_us),
+                str(action_source),
+                int(bool(intervention)),
+                f"{float(reward):.9f}",
+                int(bool(done)),
+            ]
+            + self._values(action, self.action_dim)
+            + self._values(policy_action, self.action_dim)
+            + self._values(target, self.pose_dim)
+            + self._values(obs_pose, self.pose_dim)
+            + self._values(next_obs_pose, self.pose_dim)
+        )
+
+    def close(self) -> None:
+        if not self._handle.closed:
+            self._handle.flush()
+            self._handle.close()
+
+
 class AsyncChunkSampler:
     """Infer the next chunk on a worker thread while the current prefix is executed."""
 
@@ -475,19 +618,20 @@ class BrushPPOReplayBuffer:
                 self.full = True
                 self.pos = 0
 
-    def sample(self, batch_size: int) -> ReplayBatch:
+    def sample(self, batch_size: int, device: torch.device | None = None) -> ReplayBatch:
         if self.size() <= 0:
             raise ValueError("cannot sample from an empty replay buffer")
         batch_inds = np.random.randint(0, self.size(), size=batch_size)
+        target_device = self.device if device is None else device
         return ReplayBatch(
-            qpos=torch.as_tensor(self.qpos[batch_inds], device=self.device),
-            images=torch.as_tensor(self.images[batch_inds], device=self.device).float() / 255.0,
-            actions=torch.as_tensor(self.actions[batch_inds], device=self.device),
-            old_logprobs=torch.as_tensor(self.old_logprobs[batch_inds], device=self.device),
-            advantages=torch.as_tensor(self.advantages[batch_inds], device=self.device),
-            returns=torch.as_tensor(self.returns[batch_inds], device=self.device),
-            old_values=torch.as_tensor(self.old_values[batch_inds], device=self.device),
-            executed_len=torch.as_tensor(self.executed_len[batch_inds], device=self.device),
+            qpos=torch.as_tensor(self.qpos[batch_inds], device=target_device),
+            images=torch.as_tensor(self.images[batch_inds], device=target_device),
+            actions=torch.as_tensor(self.actions[batch_inds], device=target_device),
+            old_logprobs=torch.as_tensor(self.old_logprobs[batch_inds], device=target_device),
+            advantages=torch.as_tensor(self.advantages[batch_inds], device=target_device),
+            returns=torch.as_tensor(self.returns[batch_inds], device=target_device),
+            old_values=torch.as_tensor(self.old_values[batch_inds], device=target_device),
+            executed_len=torch.as_tensor(self.executed_len[batch_inds], device=target_device),
         )
 
 
@@ -529,7 +673,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--keyboard_penalty", type=float, default=-1.0)
     parser.add_argument("--image_width", type=int, default=320)
     parser.add_argument("--image_height", type=int, default=256)
+    parser.add_argument(
+        "--episode_record_root",
+        default="/data/lcx_workspace/outputs/rl_data",
+        help="one data_collect-style directory (including MP4s) is written per episode",
+    )
     parser.add_argument("--record_targets_csv", default="/tmp/ppo_brush_real_discrete.csv")
+    parser.add_argument("--record_world_model", action="store_true")
 
     parser.add_argument(
         "--total_episodes",
@@ -546,6 +696,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--replay_buffer_size", type=int, default=1200)
     parser.add_argument("--replay_warmup_episodes", type=int, default=4)
     parser.add_argument("--train_batch_size", type=int, default=12)
+    parser.add_argument(
+        "--train_microbatch_size",
+        type=int,
+        default=0,
+        help="GPU microbatch; 0 uses train_batch_size (set below batch size for gradient accumulation)",
+    )
     parser.add_argument("--train_steps_per_cycle", type=int, default=4)
     parser.add_argument("--collect_episodes_per_cycle", type=int, default=1)
     parser.add_argument("--learning_rate", type=float, default=1e-6)
@@ -563,8 +719,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_grad_norm", type=float, default=0.5)
     parser.add_argument("--target_kl", type=float, default=None)
 
-    parser.add_argument("--reset_lift_z_min_m", type=float, default=0.05)
-    parser.add_argument("--reset_lift_z_max_m", type=float, default=0.10)
+    parser.add_argument("--reset_lift_z_min_m", type=float, default=0.04)
+    parser.add_argument("--reset_lift_z_max_m", type=float, default=0.06)
     parser.add_argument("--reset_xy_jitter_m", type=float, default=0.02)
     parser.add_argument("--reset_settle_sec", type=float, default=2.0)
     parser.add_argument("--reset_first", action="store_true", default=True)
@@ -830,6 +986,11 @@ def main() -> int:
     apply_bool_flags(args)
     if args.replay_buffer_size < args.train_batch_size:
         raise ValueError("--replay_buffer_size must be >= --train_batch_size")
+    if args.train_microbatch_size <= 0:
+        args.train_microbatch_size = args.train_batch_size
+    if args.train_microbatch_size > args.train_batch_size:
+        raise ValueError("--train_microbatch_size must be <= --train_batch_size")
+    args.train_microbatch_size = int(args.train_microbatch_size)
     if args.replay_warmup_episodes <= 0:
         raise ValueError("--replay_warmup_episodes must be positive")
     if args.train_steps_per_cycle <= 0:
@@ -930,9 +1091,12 @@ def main() -> int:
         temperature=args.discrete_temperature,
         deterministic=(args.discrete_decode == "argmax"),
     )
+    active_episode_recorder: EpisodeDataRecorder | None = None
 
     try:
         node.wait_for_ready()
+        if args.record_world_model:
+            print(f"每个 episode 独立保存数据+视频: {Path(args.episode_record_root)}")
         print(f"已加载策略: {Path(args.ckpt_dir) / args.ckpt_name}")
         print(f"RL 权重保存目录: {output_dir}  （不覆盖原始 ckpt）")
         print(f"  - {output_dir / 'policy_last.ckpt'}  可直接给 02_infer_discrete.sh 推理")
@@ -942,7 +1106,8 @@ def main() -> int:
         print(
             f"PPO replay: total_episodes={args.total_episodes} total_macros={args.total_timesteps} "
             f"buffer={args.replay_buffer_size} warmup_episodes={args.replay_warmup_episodes} "
-            f"batch={args.train_batch_size} train/cycle={args.train_steps_per_cycle} "
+            f"logical_batch={args.train_batch_size} microbatch={args.train_microbatch_size} "
+            f"accum_steps={ceil(args.train_batch_size / args.train_microbatch_size)} train/cycle={args.train_steps_per_cycle} "
             f"collect_episodes/cycle={args.collect_episodes_per_cycle} lr={args.learning_rate} "
             f"max_timesteps={args.max_timesteps}"
         )
@@ -974,6 +1139,9 @@ def main() -> int:
             node, device, stats, state_dim, use_qpos
         )
         previous_target = current_pose.copy()
+        next_obs_timestamp_us = getattr(node, "latest_observation_timestamp_us", None)
+        if next_obs_timestamp_us is None:
+            raise RuntimeError("observation response is missing a timestamp")
 
         replay_buffer = BrushPPOReplayBuffer(
             args.replay_buffer_size,
@@ -991,6 +1159,7 @@ def main() -> int:
         episode_internal_len = 0
         infer_run_id = int(time.time() * 1000)
         seq = 0
+        pending_keyboard_dz = 0.0
         start_time = time.time()
         latest_episodic_return: float | None = None
         latest_episodic_macro_length: int | None = None
@@ -1004,9 +1173,13 @@ def main() -> int:
         old_approx_kl = torch.tensor(0.0, device=device)
         approx_kl = torch.tensor(0.0, device=device)
 
-        def observe() -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+        def observe() -> tuple[torch.Tensor, torch.Tensor, np.ndarray, int]:
             wait_observation(node, args.observation_timeout_sec)
-            return build_qpos_image(node, device, stats, state_dim, use_qpos)
+            qpos, image, pose = build_qpos_image(node, device, stats, state_dim, use_qpos)
+            timestamp_us = getattr(node, "latest_observation_timestamp_us", None)
+            if timestamp_us is None:
+                raise RuntimeError("observation response is missing a timestamp")
+            return qpos, image, pose, int(timestamp_us)
 
         def consume_keys() -> tuple[float, bool, bool]:
             dz = 0.0
@@ -1033,14 +1206,18 @@ def main() -> int:
             raw_action: np.ndarray,
             current: np.ndarray,
             runtime: dict[str, Any],
-            keyboard_hit: bool,
-        ) -> tuple[bool, bool, bool]:
-            nonlocal previous_target, seq, episode_internal_len
-            dz, kbd, qhit = consume_keys()
-            keyboard_hit = keyboard_hit or kbd
+        ) -> ExecutedStep:
+            nonlocal previous_target, seq, episode_internal_len, pending_keyboard_dz
+            dz, keyboard_hit, qhit = consume_keys()
+            if pending_keyboard_dz != 0.0:
+                dz += pending_keyboard_dz
+                pending_keyboard_dz = 0.0
+                keyboard_hit = True
+            manual_commanded = False
             if qhit:
-                return False, keyboard_hit, True
-            if dz != 0.0:
+                return ExecutedStep(False, keyboard_hit, True, None, "none")
+            if keyboard_hit:
+                manual_commanded = True
                 target = current.astype(np.float32).copy()
                 target[2] += dz
                 print(
@@ -1062,7 +1239,7 @@ def main() -> int:
             else:
                 pose_text = infer.format_pose(target)
                 kind = "target"
-            skipped = "  skip_policy" if dz != 0.0 else ""
+            skipped = "  skip_policy" if manual_commanded else ""
             print(
                 f"[{episode_internal_len + 1:04d}/{args.max_timesteps}] {kind} {pose_text}  "
                 f"reward={pending_reward:.3f}{skipped}",
@@ -1074,28 +1251,30 @@ def main() -> int:
             if args.sleep_sec > 0:
                 deadline = time.monotonic() + float(args.sleep_sec)
                 while time.monotonic() < deadline:
-                    extra_dz, extra_kbd, extra_q = consume_keys()
-                    keyboard_hit = keyboard_hit or extra_kbd
+                    extra_dz, _, extra_q = consume_keys()
                     if extra_q:
                         quit_hit = True
                         break
                     if extra_dz != 0.0:
-                        nudged = previous_target.copy()
-                        nudged[2] += extra_dz
-                        infer.validate_target(previous_target, nudged, infer_args)
+                        pending_keyboard_dz += extra_dz
                         print(
-                            f"[kbd] skip remaining sleep, Z {extra_dz * 1000:+.1f}mm → z={nudged[2]:.4f}  "
-                            f"reward={float(args.keyboard_penalty):.3f}",
+                            f"[kbd] 已排队 Z {extra_dz * 1000:+.1f}mm；下一步跳过 policy 并执行",
                             flush=True,
                         )
-                        send_target(nudged)
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            return True, keyboard_hit, quit_hit
+            action_source = "keyboard" if manual_commanded else "policy"
+            return ExecutedStep(
+                True,
+                keyboard_hit,
+                quit_hit,
+                previous_target.copy(),
+                action_source,
+            )
 
         def finish_episode(quit_hit: bool) -> None:
-            nonlocal previous_target, next_qpos, next_image
+            nonlocal previous_target, next_qpos, next_image, next_obs_timestamp_us
             nonlocal episode_id, episode_return, episode_macro_len, episode_internal_len
-            nonlocal infer_run_id, seq, latest_episodic_return, stop_training
+            nonlocal infer_run_id, seq, pending_keyboard_dz, latest_episodic_return, stop_training
             nonlocal latest_episodic_macro_length, latest_episodic_internal_length
             nonlocal latest_episode_count
             latest_episodic_return = episode_return
@@ -1125,7 +1304,7 @@ def main() -> int:
             else:
                 run_infer_reset(args)
             if not stop_training:
-                next_qpos, next_image, pose = observe()
+                next_qpos, next_image, pose, next_obs_timestamp_us = observe()
                 previous_target = pose.copy()
             sampler.drain(args.observation_timeout_sec)
             episode_id += 1
@@ -1134,6 +1313,7 @@ def main() -> int:
             episode_internal_len = 0
             infer_run_id = int(time.time() * 1000)
             seq = 0
+            pending_keyboard_dz = 0.0
 
         def commit_episode_gae(
             ep_qpos: list[torch.Tensor],
@@ -1191,6 +1371,7 @@ def main() -> int:
             ep_actions: list[torch.Tensor] = []
             ep_logprobs: list[torch.Tensor] = []
             ep_rewards: list[float] = []
+            nonlocal active_episode_recorder
             ep_values: list[torch.Tensor] = []
             ep_executed: list[int] = []
 
@@ -1203,6 +1384,28 @@ def main() -> int:
             quit_hit = False
             done = False
             current_pose = node.latest_pose.copy()
+            current_obs_timestamp_us = int(next_obs_timestamp_us)
+            if args.record_world_model:
+                active_episode_recorder = EpisodeDataRecorder(
+                    Path(args.episode_record_root),
+                    episode_id=episode_id,
+                    camera_names=list(camera_names),
+                    action_dim=state_dim,
+                    pose_dim=int(current_pose.size),
+                    frames_to_video_script=ROS2_SCRIPTS / "frames_to_video.py",
+                    metadata={
+                        "task_name": args.task_name,
+                        "task_id": args.task_id,
+                        "checkpoint": str(Path(args.ckpt_dir) / args.ckpt_name),
+                        "action_mode": action_mode,
+                        "image_width": args.image_width,
+                        "image_height": args.image_height,
+                        "max_timesteps": args.max_timesteps,
+                    },
+                )
+                active_episode_recorder.record_observation(
+                    current_obs_timestamp_us, current_pose, node.latest_images
+                )
 
             while not stop_training and not done and not quit_hit:
                 runtime = {"target_delta_gain_anchor": None}
@@ -1212,20 +1415,55 @@ def main() -> int:
                 max_steps = min(max_execute, int(chunk_np.shape[0]))
 
                 while executed_len < max_steps:
-                    stepped, keyboard_hit, quit_hit = execute_one_step(
-                        chunk_np[executed_len],
+                    chunk_step = executed_len
+                    obs_pose = current_pose.copy()
+                    obs_timestamp_us = current_obs_timestamp_us
+                    execution = execute_one_step(
+                        chunk_np[chunk_step],
                         current_pose,
                         runtime,
-                        keyboard_hit,
                     )
-                    if not stepped:
+                    keyboard_hit = keyboard_hit or execution.keyboard_hit
+                    quit_hit = execution.quit_hit
+                    if not execution.stepped:
                         break
                     executed_len += 1
                     done = episode_internal_len >= args.max_timesteps
+
+                    fresh_qpos, fresh_image, fresh_pose, fresh_timestamp_us = observe()
+                    if execution.target is None:
+                        raise RuntimeError("executed step is missing its final target")
+                    effective_action = execution.target.astype(np.float64) - obs_pose.astype(np.float64)
+                    effective_action[3:] = infer.wrap_angle(effective_action[3:])
+                    if active_episode_recorder is not None:
+                        active_episode_recorder.record_observation(
+                            fresh_timestamp_us, fresh_pose, node.latest_images
+                        )
+                        active_episode_recorder.record_transition(
+                            episode_id=episode_id,
+                            step_id=episode_internal_len - 1,
+                            macro_id=episode_macro_len,
+                            chunk_step=chunk_step,
+                            obs_timestamp_us=obs_timestamp_us,
+                            next_obs_timestamp_us=fresh_timestamp_us,
+                            action_source=execution.action_source,
+                            intervention=execution.keyboard_hit,
+                            reward=(
+                                float(args.keyboard_penalty)
+                                if execution.keyboard_hit
+                                else 0.0
+                            ),
+                            done=done or quit_hit,
+                            action=effective_action,
+                            policy_action=chunk_np[chunk_step],
+                            target=execution.target,
+                            obs_pose=obs_pose,
+                            next_obs_pose=fresh_pose,
+                        )
+                    current_pose = fresh_pose
+                    current_obs_timestamp_us = fresh_timestamp_us
                     if quit_hit or done:
                         break
-                    fresh_qpos, fresh_image, fresh_pose = observe()
-                    current_pose = fresh_pose
                     if not infer_submitted:
                         sampler.submit(fresh_qpos, fresh_image)
                         infer_submitted = True
@@ -1279,6 +1517,9 @@ def main() -> int:
             committed = commit_episode_gae(
                 ep_qpos, ep_images, ep_actions, ep_logprobs, ep_rewards, ep_values, ep_executed
             )
+            if active_episode_recorder is not None:
+                active_episode_recorder.close()
+                active_episode_recorder = None
             finish_episode(quit_hit)
             return committed
 
@@ -1300,89 +1541,50 @@ def main() -> int:
                 frac = 1.0 - optimizer_step / max(estimated_optimizer_steps, 1)
                 optimizer.param_groups[0]["lr"] = max(frac, 0.0) * args.learning_rate
 
-            data = replay_buffer.sample(args.train_batch_size)
-            task_mb = None
-            if task_id is not None:
-                task_mb = task_id.expand(args.train_batch_size)
-            _, newlogprob_elem, entropy_elem, newvalue = evaluate_action_elements(
-                agent,
-                data.qpos,
-                data.images,
-                action=data.actions,
-                action_horizon=chunk_size,
-                task_id=task_mb,
-                temperature=args.discrete_temperature,
+            data = replay_buffer.sample(args.train_batch_size, device=torch.device("cpu"))
+            result = accumulated_ppo_update(
+                agent=agent,
+                optimizer=optimizer,
+                data=data,
+                args=args,
+                device=device,
+                chunk_size=chunk_size,
+                task_id=task_id,
+                evaluate_fn=evaluate_action_elements,
             )
-            logratio = newlogprob_elem - data.old_logprobs
-            ratio = logratio.exp()
-            step_idx = torch.arange(chunk_size, device=device).view(1, -1, 1)
-            mask = (step_idx < data.executed_len.view(-1, 1, 1)).to(dtype=ratio.dtype)
-            mask = mask.expand_as(ratio)
-            valid = mask.sum().clamp_min(1.0)
-            with torch.no_grad():
-                old_approx_kl = ((-logratio) * mask).sum() / valid
-                approx_kl = (((ratio - 1) - logratio) * mask).sum() / valid
-                clipfrac = (((ratio - 1.0).abs() > args.clip_coef).float() * mask).sum() / valid
-                clipfrac = float(clipfrac.item())
-
-            skip_update = args.target_kl is not None and approx_kl.item() > args.target_kl
-            if skip_update:
+            pg_loss = result.pg_loss
+            v_loss = result.v_loss
+            entropy_loss = result.entropy
+            old_approx_kl = result.old_approx_kl
+            approx_kl = result.approx_kl
+            clipfrac = result.clipfrac
+            explained_var = result.explained_var
+            if not result.updated:
                 print(
                     f"skip optimizer_step={optimizer_step + 1}, "
-                    f"approx_kl={approx_kl.item():.6f} > target_kl={args.target_kl:.6f}"
+                    f"approx_kl={approx_kl:.6f} > target_kl={args.target_kl:.6f}"
                 )
                 if writer is not None:
-                    writer.add_scalar("optimizer_step/skipped_target_kl", 1.0, optimizer_step + 1)
+                    writer.add_scalar(
+                        "optimizer_step/skipped_target_kl", 1.0, optimizer_step + 1
+                    )
                 return False
 
-            mb_advantages = data.advantages
-            if args.norm_adv:
-                mb_advantages = (mb_advantages - mb_advantages.mean()) / (
-                    mb_advantages.std(unbiased=False) + 1e-8
-                )
-            adv = mb_advantages.unsqueeze(1).unsqueeze(2)
-            pg_loss1 = -adv * ratio
-            pg_loss2 = -adv * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
-            pg_loss = (torch.max(pg_loss1, pg_loss2) * mask).sum() / valid
-
-            newvalue = newvalue.view(-1)
-            if args.clip_vloss:
-                v_loss_unclipped = (newvalue - data.returns) ** 2
-                v_clipped = data.old_values + torch.clamp(
-                    newvalue - data.old_values,
-                    -args.clip_coef,
-                    args.clip_coef,
-                )
-                v_loss_clipped = (v_clipped - data.returns) ** 2
-                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
-            else:
-                v_loss = 0.5 * ((newvalue - data.returns) ** 2).mean()
-
-            entropy_loss = (entropy_elem * mask).sum() / valid
-            loss = pg_loss - args.ent_coef * entropy_loss + args.vf_coef * v_loss
-            optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
-            optimizer.step()
             optimizer_step += 1
-
-            y_pred = data.old_values.detach().cpu().numpy()
-            y_true = data.returns.detach().cpu().numpy()
-            var_y = np.var(y_true)
-            explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
             print(
                 f"cycle={cycle}, cycle_train_step={cycle_train_step}, "
                 f"optimizer_step={optimizer_step}, global_step={global_step}, "
-                f"replay_size={replay_buffer.size()}, pg_loss={pg_loss.item():.6f}, "
-                f"v_loss={v_loss.item():.6f}, entropy_loss={entropy_loss.item():.6f}, "
-                f"approx_kl={approx_kl.item():.6f}"
+                f"replay_size={replay_buffer.size()}, logical_batch={args.train_batch_size}, "
+                f"microbatch={args.train_microbatch_size}, pg_loss={pg_loss:.6f}, "
+                f"v_loss={v_loss:.6f}, entropy_loss={entropy_loss:.6f}, "
+                f"approx_kl={approx_kl:.6f}"
             )
             if writer is not None:
-                writer.add_scalar("optimizer_step/losses/value_loss", v_loss.item(), optimizer_step)
-                writer.add_scalar("optimizer_step/losses/policy_loss", pg_loss.item(), optimizer_step)
-                writer.add_scalar("optimizer_step/losses/entropy", entropy_loss.item(), optimizer_step)
-                writer.add_scalar("optimizer_step/losses/old_approx_kl", old_approx_kl.item(), optimizer_step)
-                writer.add_scalar("optimizer_step/losses/approx_kl", approx_kl.item(), optimizer_step)
+                writer.add_scalar("optimizer_step/losses/value_loss", v_loss, optimizer_step)
+                writer.add_scalar("optimizer_step/losses/policy_loss", pg_loss, optimizer_step)
+                writer.add_scalar("optimizer_step/losses/entropy", entropy_loss, optimizer_step)
+                writer.add_scalar("optimizer_step/losses/old_approx_kl", old_approx_kl, optimizer_step)
+                writer.add_scalar("optimizer_step/losses/approx_kl", approx_kl, optimizer_step)
                 writer.add_scalar("optimizer_step/losses/clipfrac", clipfrac, optimizer_step)
                 writer.add_scalar("optimizer_step/losses/explained_variance", explained_var, optimizer_step)
                 writer.add_scalar("optimizer_step/charts/replay_buffer_size", replay_buffer.size(), optimizer_step)
@@ -1399,11 +1601,11 @@ def main() -> int:
                         optimizer_step,
                     )
                 writer.add_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], global_step)
-                writer.add_scalar("losses/value_loss", v_loss.item(), global_step)
-                writer.add_scalar("losses/policy_loss", pg_loss.item(), global_step)
-                writer.add_scalar("losses/entropy", entropy_loss.item(), global_step)
-                writer.add_scalar("losses/old_approx_kl", old_approx_kl.item(), global_step)
-                writer.add_scalar("losses/approx_kl", approx_kl.item(), global_step)
+                writer.add_scalar("losses/value_loss", v_loss, global_step)
+                writer.add_scalar("losses/policy_loss", pg_loss, global_step)
+                writer.add_scalar("losses/entropy", entropy_loss, global_step)
+                writer.add_scalar("losses/old_approx_kl", old_approx_kl, global_step)
+                writer.add_scalar("losses/approx_kl", approx_kl, global_step)
                 writer.add_scalar("losses/clipfrac", clipfrac, global_step)
                 writer.add_scalar("losses/explained_variance", explained_var, global_step)
             return True
@@ -1455,6 +1657,8 @@ def main() -> int:
         )
         return 0
     finally:
+        if active_episode_recorder is not None:
+            active_episode_recorder.close()
         sampler.close()
         keys.close()
         publisher.close()
