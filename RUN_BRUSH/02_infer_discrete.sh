@@ -39,7 +39,8 @@ export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-
 export PAPER_CAMERA_HZ="20.0"
 export PAPER_CAMERA_ZOOM="2.25"
 export INFER_RECORD_IMAGES="1"
-export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/lcx_workspace/outputs/data_collect}"
+export INFER_RECORD_ROOT="${INFER_RECORD_ROOT:-/data/lcx_workspace/outputs/infer}"
+export INFER_RECORD_SESSION_SUFFIX="${INFER_RECORD_SESSION_SUFFIX:-}"
 export INFER_RECORD_CSV="/tmp/infer_3cam_20260812_cmd_delta_perdim.csv"
 
 export INFER_AUTO_START="1"
@@ -47,8 +48,8 @@ export INFER_AUTO_START="1"
 export INFER_PRINT_ACTION="delta"
 # 循环：infer → Enter=抬笔+小XY reset / c=不reset继续 / q=退出
 export INFER_AUTO_LOOP="1"
-export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.04}"  # 抬笔随机 4cm
-export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.06}"  # 抬笔随机 6cm
+export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.10}"  # 抬笔 10cm
+export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.10}"  # 与 min 相同=固定 10cm
 export INFER_RESET_XY_JITTER_M="${INFER_RESET_XY_JITTER_M:-0.02}"    # XY≤2cm（硬上限）
 export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
 export INFER_KEYBOARD_STOP="1"   # infer 窗口按 q 急停本轮
@@ -123,8 +124,8 @@ echo "cameras=${INFER_CAMERA_NAMES}"
 echo "decode=${INFER_DISCRETE_DECODE}, temperature=${INFER_DISCRETE_TEMPERATURE}"
 echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP)"
 echo "action_mode=delta: target = current_pose + predicted_physical_delta"
-echo "print_action=${INFER_PRINT_ACTION}（tmux infer 窗口逐步打印）"
-echo "auto_loop=${INFER_AUTO_LOOP}：Enter=Z∈[${INFER_RESET_LIFT_Z_MIN_M},${INFER_RESET_LIFT_Z_MAX_M}]m随机抬笔+XY≤${INFER_RESET_XY_JITTER_M}m；c=不reset继续；q=退出"
+echo "print_action=${INFER_PRINT_ACTION}（infer 窗口逐步打印 dx/dy/dz 与 safety 是否过滤）"
+echo "auto_loop=${INFER_AUTO_LOOP}：Enter=抬笔 ${INFER_RESET_LIFT_Z_MIN_M}~${INFER_RESET_LIFT_Z_MAX_M}m + XY≤${INFER_RESET_XY_JITTER_M}m；c=不reset继续；q=退出（需聚焦 infer 窗口）"
 echo "keyboard_stop=${INFER_KEYBOARD_STOP}：推理中按 q 急停"
 echo "无需网页输入：约 12 秒后自动开始推理"
 

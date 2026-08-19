@@ -202,49 +202,220 @@ class BrushDiscreteActorCritic(nn.Module):
 
 
 class StdinControlListener:
-    """TTY 非阻塞：↑=+Z、↓=-Z、q=急停。"""
+    """Responsive GUI-held-key listener with raw-TTY fallback."""
 
     UP = "up"
     DOWN = "down"
     QUIT = "quit"
+    _RELEASE_DEBOUNCE_MS = 50
+    _TTY_KEY_LEASE_SEC = 0.16
 
     def __init__(self, enabled: bool = True) -> None:
-        self.enabled = bool(enabled) and sys.stdin.isatty()
+        self._requested = bool(enabled)
         self._fd: Optional[int] = None
         self._old_attrs = None
-        if not self.enabled:
-            return
-        self._fd = sys.stdin.fileno()
-        self._old_attrs = termios.tcgetattr(self._fd)
-        tty.setcbreak(self._fd)
-        while select.select([sys.stdin], [], [], 0.0)[0]:
-            os.read(self._fd, 1)
+        self._lock = threading.Lock()
+        self._held = {self.UP: False, self.DOWN: False}
+        self._tty_held_until = {self.UP: 0.0, self.DOWN: 0.0}
+        self._quit_requested = False
+        self._gui_stop = threading.Event()
+        self._gui_thread: threading.Thread | None = None
+        self._gui_started = False
+
+        tty_enabled = self._requested and sys.stdin.isatty()
+        if tty_enabled:
+            self._fd = sys.stdin.fileno()
+            self._old_attrs = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+            while select.select([sys.stdin], [], [], 0.0)[0]:
+                os.read(self._fd, 32)
+
+        gui_enabled = self._requested and bool(os.environ.get("DISPLAY"))
+        if gui_enabled:
+            self._gui_thread = threading.Thread(
+                target=self._run_gui,
+                name="ppo_keyboard_gui",
+                daemon=True,
+            )
+            self._gui_thread.start()
+        self.enabled = tty_enabled or gui_enabled
+
+    def _set_held(self, direction: str, held: bool) -> None:
+        with self._lock:
+            self._held[direction] = bool(held)
+
+    def _clear_held(self) -> None:
+        with self._lock:
+            self._held[self.UP] = False
+            self._held[self.DOWN] = False
+
+    def _run_gui(self) -> None:
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+
+            root = tk.Tk()
+            root.title("PPO 键盘干预")
+            root.geometry("500x270")
+            root.minsize(460, 250)
+            try:
+                root.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            status = tk.StringVar(value="停止")
+            hint = tk.StringVar(value="请单击本窗口，再按住 ↑/↓ 或 W/S")
+            frame = ttk.Frame(root, padding=20)
+            frame.pack(fill=tk.BOTH, expand=True)
+            ttk.Label(frame, text="PPO 末端 Z 键盘干预", font=("Sans", 18, "bold")).pack()
+            ttk.Label(frame, text="按住 ↑/W：+Z    按住 ↓/S：-Z", font=("Sans", 14)).pack(pady=12)
+            ttk.Label(frame, textvariable=status, font=("Sans", 26, "bold")).pack()
+            ttk.Label(frame, textvariable=hint, foreground="#a33").pack(pady=12)
+            ttk.Label(frame, text="q：急停训练；窗口失焦会立即清除按键状态").pack(side=tk.BOTTOM)
+
+            release_jobs: dict[str, str] = {}
+
+            def direction_for(keysym: str) -> str | None:
+                key = keysym.lower()
+                if key in ("up", "w"):
+                    return self.UP
+                if key in ("down", "s"):
+                    return self.DOWN
+                return None
+
+            def refresh_status() -> None:
+                with self._lock:
+                    up = self._held[self.UP]
+                    down = self._held[self.DOWN]
+                status.set("+Z" if up and not down else ("-Z" if down and not up else "停止"))
+
+            def cancel_release(direction: str) -> None:
+                job = release_jobs.pop(direction, None)
+                if job is not None:
+                    try:
+                        root.after_cancel(job)
+                    except tk.TclError:
+                        pass
+
+            def confirm_release(direction: str) -> None:
+                release_jobs.pop(direction, None)
+                self._set_held(direction, False)
+                refresh_status()
+
+            def on_press(event):
+                if event.keysym.lower() == "q":
+                    with self._lock:
+                        self._quit_requested = True
+                    self._clear_held()
+                    status.set("急停")
+                    return "break"
+                direction = direction_for(event.keysym)
+                if direction is not None:
+                    cancel_release(direction)
+                    self._set_held(direction, True)
+                    refresh_status()
+                return "break"
+
+            def on_release(event):
+                direction = direction_for(event.keysym)
+                if direction is not None:
+                    cancel_release(direction)
+                    release_jobs[direction] = root.after(
+                        self._RELEASE_DEBOUNCE_MS,
+                        lambda d=direction: confirm_release(d),
+                    )
+                return "break"
+
+            def clear_for_focus_loss() -> None:
+                for direction in list(release_jobs):
+                    cancel_release(direction)
+                self._clear_held()
+                refresh_status()
+                hint.set("窗口已失焦，干预停止；单击窗口后继续")
+
+            def on_focus_out(event) -> None:
+                if str(event.widget) == str(root):
+                    root.after(20, clear_for_focus_loss)
+
+            def check_stop() -> None:
+                if self._gui_stop.is_set():
+                    self._clear_held()
+                    root.quit()
+                    return
+                root.after(50, check_stop)
+
+            root.bind("<KeyPress>", on_press)
+            root.bind("<KeyRelease>", on_release)
+            root.bind("<FocusOut>", on_focus_out)
+            root.protocol("WM_DELETE_WINDOW", lambda: (self._clear_held(), root.quit()))
+            root.after(50, check_stop)
+            root.after(150, lambda: (root.lift(), root.focus_force()))
+            self._gui_started = True
+            print("[kbd] 已打开 PPO 键盘干预窗口；请聚焦窗口后按住 ↑/↓ 或 W/S", flush=True)
+            try:
+                root.mainloop()
+            finally:
+                self._gui_started = False
+                self._clear_held()
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+        except Exception as exc:
+            self._clear_held()
+            print(f"[kbd] 图形键盘窗口不可用，继续使用 infer 终端: {exc}", flush=True)
+
+    @property
+    def gui_active(self) -> bool:
+        return bool(self._gui_started)
+
+    def held_z_direction(self) -> int:
+        with self._lock:
+            return int(self._held[self.UP]) - int(self._held[self.DOWN])
+
+    def tty_z_direction(self) -> int:
+        now = time.monotonic()
+        return int(now < self._tty_held_until[self.UP]) - int(
+            now < self._tty_held_until[self.DOWN]
+        )
 
     def poll_events(self) -> list[str]:
-        if not self.enabled or self._fd is None:
+        if not self.enabled:
             return []
         events: list[str] = []
-        while select.select([sys.stdin], [], [], 0.0)[0]:
-            ch = os.read(self._fd, 1)
-            if ch in (b"q", b"Q"):
+        if self._fd is not None:
+            while select.select([sys.stdin], [], [], 0.0)[0]:
+                chunk = os.read(self._fd, 32)
+                text = chunk.decode(errors="ignore")
+                if "q" in text.lower():
+                    events.append(self.QUIT)
+                if "\x1b[A" in text or "\x1bOA" in text or "w" in text.lower():
+                    self._tty_held_until[self.UP] = (
+                        time.monotonic() + self._TTY_KEY_LEASE_SEC
+                    )
+                if "\x1b[B" in text or "\x1bOB" in text or "s" in text.lower():
+                    self._tty_held_until[self.DOWN] = (
+                        time.monotonic() + self._TTY_KEY_LEASE_SEC
+                    )
+        with self._lock:
+            if self._quit_requested:
                 events.append(self.QUIT)
-                continue
-            if ch == b"\x1b":
-                seq = ch
-                if select.select([sys.stdin], [], [], 0.02)[0]:
-                    seq += os.read(self._fd, 8)
-                if seq.startswith((b"\x1b[A", b"\x1bOA")):
-                    events.append(self.UP)
-                elif seq.startswith((b"\x1b[B", b"\x1bOB")):
-                    events.append(self.DOWN)
-                continue
-            if ch in (b"w", b"W"):
-                events.append(self.UP)
-            elif ch in (b"s", b"S"):
-                events.append(self.DOWN)
+                self._quit_requested = False
+            gui_up = self._held[self.UP]
+            gui_down = self._held[self.DOWN]
+        now = time.monotonic()
+        up = gui_up or now < self._tty_held_until[self.UP]
+        down = gui_down or now < self._tty_held_until[self.DOWN]
+        if up and not down:
+            events.append(self.UP)
+        elif down and not up:
+            events.append(self.DOWN)
         return events
 
     def close(self) -> None:
+        self._gui_stop.set()
+        self._clear_held()
+        if self._gui_thread is not None:
+            self._gui_thread.join(timeout=2.0)
         if self._fd is not None and self._old_attrs is not None:
             try:
                 termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
@@ -252,6 +423,8 @@ class StdinControlListener:
                 pass
         self._fd = None
         self._old_attrs = None
+        self._tty_held_until[self.UP] = 0.0
+        self._tty_held_until[self.DOWN] = 0.0
         self.enabled = False
 
 
@@ -1121,7 +1294,7 @@ def main() -> int:
         )
         if keys.enabled:
             print(
-                f"键盘优先于当前一步策略（请聚焦 infer 窗口）：↑/w=+Z {args.keyboard_z_step_m * 1000:.1f}mm，"
+                f"键盘优先于当前一步策略（请聚焦弹出的 PPO 键盘干预窗口；无 DISPLAY 时聚焦 infer 终端）：↑/w=+Z {args.keyboard_z_step_m * 1000:.1f}mm，"
                 f"↓/s=-Z {args.keyboard_z_step_m * 1000:.1f}mm；该步不发推理动作，只动 Z，下一步恢复推理。"
                 f"有方向键则该宏步 reward={args.keyboard_penalty}，否则 0；q=急停并结束训练",
                 flush=True,
@@ -1160,6 +1333,7 @@ def main() -> int:
         infer_run_id = int(time.time() * 1000)
         seq = 0
         pending_keyboard_dz = 0.0
+        pending_keyboard_source: str | None = None
         start_time = time.time()
         latest_episodic_return: float | None = None
         latest_episodic_macro_length: int | None = None
@@ -1208,10 +1382,13 @@ def main() -> int:
             runtime: dict[str, Any],
         ) -> ExecutedStep:
             nonlocal previous_target, seq, episode_internal_len, pending_keyboard_dz
+            nonlocal pending_keyboard_source
             dz, keyboard_hit, qhit = consume_keys()
             if pending_keyboard_dz != 0.0:
-                dz += pending_keyboard_dz
+                if not keyboard_hit:
+                    dz = pending_keyboard_dz
                 pending_keyboard_dz = 0.0
+                pending_keyboard_source = None
                 keyboard_hit = True
             manual_commanded = False
             if qhit:
@@ -1256,11 +1433,19 @@ def main() -> int:
                         quit_hit = True
                         break
                     if extra_dz != 0.0:
-                        pending_keyboard_dz += extra_dz
-                        print(
-                            f"[kbd] 已排队 Z {extra_dz * 1000:+.1f}mm；下一步跳过 policy 并执行",
-                            flush=True,
-                        )
+                        gui_direction = keys.held_z_direction()
+                        source = "gui" if gui_direction != 0 else "tty"
+                        changed = extra_dz != pending_keyboard_dz or source != pending_keyboard_source
+                        pending_keyboard_dz = extra_dz
+                        pending_keyboard_source = source
+                        if changed:
+                            print(
+                                f"[kbd:{source}] 已排队 Z {extra_dz * 1000:+.1f}mm；下一步跳过 policy 并执行",
+                                flush=True,
+                            )
+                    elif keys.gui_active and pending_keyboard_source == "gui":
+                        pending_keyboard_dz = 0.0
+                        pending_keyboard_source = None
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             action_source = "keyboard" if manual_commanded else "policy"
             return ExecutedStep(
@@ -1274,7 +1459,8 @@ def main() -> int:
         def finish_episode(quit_hit: bool) -> None:
             nonlocal previous_target, next_qpos, next_image, next_obs_timestamp_us
             nonlocal episode_id, episode_return, episode_macro_len, episode_internal_len
-            nonlocal infer_run_id, seq, pending_keyboard_dz, latest_episodic_return, stop_training
+            nonlocal infer_run_id, seq, pending_keyboard_dz, pending_keyboard_source
+            nonlocal latest_episodic_return, stop_training
             nonlocal latest_episodic_macro_length, latest_episodic_internal_length
             nonlocal latest_episode_count
             latest_episodic_return = episode_return
@@ -1314,6 +1500,7 @@ def main() -> int:
             infer_run_id = int(time.time() * 1000)
             seq = 0
             pending_keyboard_dz = 0.0
+            pending_keyboard_source = None
 
         def commit_episode_gae(
             ep_qpos: list[torch.Tensor],

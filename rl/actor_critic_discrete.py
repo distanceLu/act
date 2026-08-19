@@ -2,8 +2,8 @@
 Minimal discrete ACT rollout on ManiSkill DrawTriangle-v1.
 
 Example:
-    CUDA_VISIBLE_DEVICES=1 python rl/actor_critic_discrete.py \
-        --ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete \
+    CUDA_VISIBLE_DEVICES=0 python rl/actor_critic_discrete.py \
+        --ckpt-dir /data/yanjie/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --num-episodes 10 \
         --save-video \
@@ -57,6 +57,35 @@ from dense_draw_triangle_reward import (  # noqa: E402
     parse_qpos,
 )
 from detr.models import build_ACT_model  # noqa: E402
+
+WRITABLE_VIDEO_DIR = Path("/data/lcx_workspace/outputs/rl/draw_triangle_discrete/rollout_videos")
+
+
+def resolve_video_dir(ckpt_dir: str, video_dir: str | None) -> Path:
+    """Prefer --video-dir, else {ckpt_dir}/rollout_videos; fall back if unwritable."""
+    candidates = []
+    if video_dir:
+        candidates.append(Path(video_dir))
+    candidates.append(Path(ckpt_dir) / "rollout_videos")
+    candidates.append(WRITABLE_VIDEO_DIR)
+    last_error: OSError | None = None
+    seen: set[Path] = set()
+    for path in candidates:
+        path = path.expanduser()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".write_probe"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+            if path != candidates[0]:
+                print(f"WARNING: 视频目录不可写，改存到 {path}")
+            return path
+        except OSError as exc:
+            last_error = exc
+    raise PermissionError(f"无法创建可写视频目录: {last_error}") from last_error
 
 
 class ACTDiscreteActorCriticPolicy(nn.Module):
@@ -342,7 +371,7 @@ def run_episode(
                 break
 
     if args.save_video:
-        video_dir = Path(args.video_dir or Path(args.ckpt_dir) / "rollout_videos")
+        video_dir = resolve_video_dir(args.ckpt_dir, args.video_dir)
         video_path = video_dir / f"episode_{episode_id:03d}.mp4"
         save_mp4(video_frames, video_path, args.video_fps)
 

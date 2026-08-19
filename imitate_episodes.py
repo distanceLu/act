@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import os
+import re
 import pickle
 import argparse
 import matplotlib.pyplot as plt
@@ -60,8 +61,26 @@ def main(args):
         else:
             from aloha_scripts.constants import TASK_CONFIGS as ALOHA_TASK_CONFIGS
             task_config = ALOHA_TASK_CONFIGS[task_name]
-    dataset_dir = task_config['dataset_dir']
-    num_episodes = task_config['num_episodes']
+    dataset_dir = args.get('dataset_dir') or task_config['dataset_dir']
+    if args.get('dataset_dir'):
+        dataset_dir = os.path.abspath(os.path.expanduser(dataset_dir))
+        if not os.path.isdir(dataset_dir):
+            raise FileNotFoundError(f'--dataset_dir not found: {dataset_dir}')
+        episode_ids = sorted(
+            int(match.group(1))
+            for name in os.listdir(dataset_dir)
+            if (match := re.fullmatch(r'episode_(\d+)\.hdf5', name))
+        )
+        if not episode_ids:
+            raise FileNotFoundError(f'No episode_*.hdf5 found in --dataset_dir: {dataset_dir}')
+        if episode_ids != list(range(len(episode_ids))):
+            raise ValueError(
+                f'--dataset_dir episode ids must be contiguous from 0, got {episode_ids}'
+            )
+        num_episodes = len(episode_ids)
+        print(f'Dataset override: {dataset_dir} ({num_episodes} episodes)')
+    else:
+        num_episodes = task_config['num_episodes']
     episode_len = task_config['episode_len']
     camera_names = task_config['camera_names']
     state_dim = task_config.get('state_dim', 14)
@@ -486,40 +505,18 @@ def train_bc(train_dataloader, val_dataloader, config):
     policy = make_policy(policy_class, policy_config)
     policy.cuda()
     if init_ckpt:
+        configured_bin_centers = None
+        if config.get('action_type') == 'discrete' and hasattr(policy, 'action_bin_centers'):
+            configured_bin_centers = policy.action_bin_centers.detach().clone()
         print(f'Loading init weights: {init_ckpt}')
         state_dict = torch.load(init_ckpt, map_location='cuda')
         load_status = policy.load_state_dict(state_dict, strict=True)
         print(f'init_ckpt load: {load_status}')
-        # Discrete: ckpt carries action_bin_centers; keep discretize min/max in sync
-        # and rewrite the run's CSV/stats so inference matches training.
-        if config.get('action_type') == 'discrete' and hasattr(policy, 'action_bin_centers'):
-            from policy import sync_action_bin_bounds_from_centers
-            sync_action_bin_bounds_from_centers(policy)
-            policy_config['action_bin_min'] = policy.action_bin_min
-            policy_config['action_bin_max'] = policy.action_bin_max
-            table_out = os.path.join(ckpt_dir, 'action_bin_bounds.csv')
-            save_action_bin_table(
-                table_out,
-                policy.action_bin_min,
-                policy.action_bin_max,
-                source_note=f'synced from init_ckpt centers: {init_ckpt}',
-            )
-            stats_path = os.path.join(ckpt_dir, 'dataset_stats.pkl')
-            if os.path.isfile(stats_path):
-                with open(stats_path, 'rb') as f:
-                    stats = pickle.load(f)
-                stats['action_bin_min'] = policy.action_bin_min
-                stats['action_bin_max'] = policy.action_bin_max
-                stats['action_bin_table'] = table_out
-                stats['action_bin_bound_source'] = f'synced from init_ckpt: {init_ckpt}'
-                stats['init_ckpt'] = init_ckpt
-                with open(stats_path, 'wb') as f:
-                    pickle.dump(stats, f)
-            print(
-                f'Synced discrete bins from init_ckpt -> {table_out}\n'
-                f'  lower={policy.action_bin_min}\n'
-                f'  upper={policy.action_bin_max}'
-            )
+        # The current dataset/table defines bin semantics. Never import bin centers
+        # from a warm-start checkpoint.
+        if configured_bin_centers is not None:
+            policy.action_bin_centers.copy_(configured_bin_centers)
+            print('Kept current dataset action bins; ignored init_ckpt action_bin_centers')
     optimizer = make_optimizer(policy_class, policy)
     writer = SummaryWriter(log_dir=os.path.join(ckpt_dir, 'tensorboard'))
 
@@ -616,6 +613,8 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt_dir', action='store', type=str, help='ckpt_dir', required=True)
     parser.add_argument('--policy_class', action='store', type=str, help='policy_class, capitalize', required=True)
     parser.add_argument('--task_name', action='store', type=str, help='task_name', required=True)
+    parser.add_argument('--dataset_dir', action='store', type=str, default=None,
+                        help='Optional dataset directory override; episode count is detected automatically.')
     parser.add_argument('--batch_size', action='store', type=int, help='batch_size', required=True)
     parser.add_argument('--seed', action='store', type=int, help='seed', required=True)
     parser.add_argument('--num_epochs', action='store', type=int, help='num_epochs', required=True)
@@ -670,8 +669,8 @@ if __name__ == '__main__':
         default=None,
         help='Optional path to a policy_*.ckpt to warm-start training '
              '(model weights only; optimizer starts fresh). '
-             'For discrete ACT, action_bin_centers from the ckpt are kept and '
-             'action_bin_bounds.csv / dataset_stats.pkl are synced to match.',
+             'For discrete ACT, current dataset/table action bins are kept; '
+             'action_bin_centers from the init checkpoint are ignored.',
     )
 
     main(vars(parser.parse_args()))

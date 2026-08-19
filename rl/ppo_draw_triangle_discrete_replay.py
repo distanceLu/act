@@ -7,12 +7,12 @@ low-level ``env.step`` calls. Discrete ACT keeps policy ratios at the finest
 ``(chunk, action_dim)`` granularity.
 
 Example:
-    CUDA_VISIBLE_DEVICES=2 python rl/ppo_draw_triangle_discrete_replay.py \
-        --ckpt-dir /media/shugen/LcxDisk/checkpoint/draw_triangle_discrete \
+    CUDA_VISIBLE_DEVICES=0 python act/rl/ppo_draw_triangle_discrete_replay.py \
+        --ckpt-dir /data/yanjie/draw_triangle_discrete \
         --ckpt-name policy_best.ckpt \
         --total-timesteps 100000 \
         --replay-warmup-steps 512 \
-        --train-steps-per-cycle 128 \
+        --train-steps-per-cycle 4 \
         --collect-steps-per-cycle 16 \
         --train-batch-size 32 \
         --replay-buffer-size 4096 \

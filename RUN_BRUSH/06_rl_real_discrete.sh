@@ -10,6 +10,37 @@ ROOT="/data/lcx_workspace"
 LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 ACT_ROOT="${ROOT}/act"
 
+if ! command -v conda >/dev/null 2>&1; then
+  for conda_sh in \
+    "${HOME}/miniconda3/etc/profile.d/conda.sh" \
+    "${ROOT}/miniconda3/etc/profile.d/conda.sh"; do
+    if [[ -f "${conda_sh}" ]]; then
+      # shellcheck source=/dev/null
+      source "${conda_sh}"
+      break
+    fi
+  done
+fi
+if ! command -v conda >/dev/null 2>&1; then
+  echo "找不到 conda，无法 activate aloha" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate aloha
+
+# 与 collect_data.sh 一致：优先使用图形窗口读取真实 KeyPress/KeyRelease。
+if [[ -z "${DISPLAY:-}" ]]; then
+  if [[ -S /tmp/.X11-unix/X0 ]]; then
+    export DISPLAY=":0"
+  elif [[ -S /tmp/.X11-unix/X1 ]]; then
+    export DISPLAY=":1"
+  fi
+fi
+if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then
+  export XAUTHORITY="${HOME}/.Xauthority"
+fi
+
 # ======================== 可直接修改的推理 / reset 参数 ========================
 export SESSION="${SESSION:-brush_rl_3cam_20260813_cmd_delta_perdim}"
 export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260813_144735}"
@@ -20,7 +51,7 @@ export INFER_ACTION_TYPE="discrete"
 
 export INFER_CAMERA_NAMES="pool pool1 paper_aruco"
 export INFER_CHUNK_SIZE="50"
-export INFER_MAX_TIMESTEPS="200"
+export INFER_MAX_TIMESTEPS="100"
 export INFER_SLEEP_SEC="0.18"
 export INFER_DEVICE="cuda"
 
@@ -46,8 +77,8 @@ export INFER_RECORD_CSV="/tmp/ppo_brush_real_discrete.csv"
 export INFER_AUTO_START="1"
 export INFER_AUTO_LOOP="0"
 export INFER_PRINT_ACTION="delta"
-export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.04}"
-export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.06}"
+export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.03}"
+export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.05}"
 export INFER_RESET_XY_JITTER_M="${INFER_RESET_XY_JITTER_M:-0.02}"
 export INFER_RESET_SETTLE_SEC="${INFER_RESET_SETTLE_SEC:-2}"
 export INFER_KEYBOARD_STOP="1"
@@ -64,7 +95,7 @@ export RL_REPLAY_WARMUP_EPISODES="${RL_REPLAY_WARMUP_EPISODES:-4}"
 export RL_TRAIN_BATCH_SIZE="${RL_TRAIN_BATCH_SIZE:-512}"
 export RL_TRAIN_STEPS_PER_CYCLE="${RL_TRAIN_STEPS_PER_CYCLE:-16}"
 export RL_COLLECT_EPISODES_PER_CYCLE="${RL_COLLECT_EPISODES_PER_CYCLE:-1}"
-export RL_LR="${RL_LR:-1e-6}"
+export RL_LR="${RL_LR:-1e-5}"
 export RL_TRAIN_MICROBATCH_SIZE="${RL_TRAIN_MICROBATCH_SIZE:-128}"
 export RL_REPLAN_INTERVAL="${RL_REPLAN_INTERVAL:-0}"
 export RL_PROMPT_RESET="${RL_PROMPT_RESET:-0}"
@@ -154,7 +185,7 @@ echo "episode max_timesteps=${INFER_MAX_TIMESTEPS}（约 $(python3 -c "print(rou
 echo "episode_record=${RL_RECORD_WORLD_MODEL}（每个 episode 独立写入 ${RL_EPISODE_RECORD_ROOT}，含三路 MP4）"
 echo "PPO: total_episodes=${RL_TOTAL_EPISODES} total_macros=${RL_TOTAL_TIMESTEPS} buffer=${RL_REPLAY_BUFFER_SIZE} warmup_episodes=${RL_REPLAY_WARMUP_EPISODES} logical_batch=${RL_TRAIN_BATCH_SIZE} microbatch=${RL_TRAIN_MICROBATCH_SIZE} train/cycle=${RL_TRAIN_STEPS_PER_CYCLE} collect_episodes/cycle=${RL_COLLECT_EPISODES_PER_CYCLE} lr=${RL_LR}"
 echo "replan: RL_REPLAN_INTERVAL=${RL_REPLAN_INTERVAL}（0=新 chunk 一推理完就丢掉旧剩余，按已执行前缀算 A；GAE 在整轮 episode 结束时计算）"
-echo "键盘优先于当前一步策略：↑=+Z、↓=-Z，单次 ${RL_KEYBOARD_Z_STEP_M}m（默认 5mm）；该步不发推理动作，下一步恢复推理；有方向键的宏步 reward=${RL_KEYBOARD_PENALTY}，否则 0（q=急停）"
+echo "键盘干预：聚焦弹出的 PPO 键盘干预窗口，按住 ↑/w=+Z、↓/s=-Z；每个控制步 ${RL_KEYBOARD_Z_STEP_M}m（默认 5mm），松开即停止接管；干预步不发 policy 动作，reward=${RL_KEYBOARD_PENALTY}（q=急停）"
 echo "auto_reset: Z∈[${INFER_RESET_LIFT_Z_MIN_M},${INFER_RESET_LIFT_Z_MAX_M}]m XY≤${INFER_RESET_XY_JITTER_M}m"
 echo "prompt_reset=${RL_PROMPT_RESET}（1=每轮结束后 Enter/c/q，与 infer auto_loop 相同）"
 echo "infer 窗口约 12 秒后自动开始 PPO 采集+更新"

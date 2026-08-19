@@ -134,6 +134,28 @@ def format_pose(pose: np.ndarray) -> str:
     )
 
 
+def format_delta_xyz(delta: np.ndarray) -> str:
+    mm = delta[:3].astype(np.float64) * 1000.0
+    return (
+        f"dx={mm[0]:+.2f}mm dy={mm[1]:+.2f}mm dz={mm[2]:+.2f}mm "
+        f"|Δ|={float(np.linalg.norm(mm)):.2f}mm"
+    )
+
+
+def format_safety_feedback(feedback: Optional[dict[str, Any]]) -> str:
+    if not feedback:
+        return "safety=无回执"
+    status = str(feedback.get("status") or "")
+    code = str(feedback.get("code") or "").strip()
+    if status == "accepted":
+        return "safety=通过"
+    if status == "filtered":
+        return f"safety=已过滤 {code}".rstrip()
+    if status == "dropped":
+        return f"safety=丢弃 {code}".rstrip()
+    return f"safety={status} {code}".strip()
+
+
 class StdinQuitListener:
     """TTY 下非阻塞检测按键 q/Q，用于推理急停。"""
 
@@ -443,7 +465,7 @@ class ZmqTargetPublisher:
         self.socket.setsockopt(zmq.LINGER, 0)
         self.socket.connect(endpoint)
 
-    def send_target(self, seq: int, pose: np.ndarray, run_id: int) -> None:
+    def send_target(self, seq: int, pose: np.ndarray, run_id: int) -> bool:
         try:
             self.socket.send_json(
                 {
@@ -456,8 +478,61 @@ class ZmqTargetPublisher:
                 },
                 flags=self.zmq.NOBLOCK,
             )
+            return True
         except self.zmq.Again:
-            return
+            return False
+
+    def close(self) -> None:
+        self.socket.close(linger=0)
+
+
+class ZmqSafetyFeedback:
+    """Subscribe to safety-box accept/filter results for the infer window."""
+
+    def __init__(self, endpoint: str):
+        try:
+            import zmq
+        except ImportError as exc:
+            raise RuntimeError("缺少 pyzmq，无法订阅 safety 过滤结果") from exc
+        self.zmq = zmq
+        self.context = zmq.Context.instance()
+        self.socket = self.context.socket(zmq.SUB)
+        self.socket.setsockopt(zmq.SUBSCRIBE, b"")
+        self.socket.setsockopt(zmq.RCVHWM, 16)
+        self.socket.setsockopt(zmq.LINGER, 0)
+        self.socket.connect(endpoint)
+        # PUB/SUB slow-joiner：等 safety 侧 PUB 就绪
+        time.sleep(0.2)
+
+    def wait_for(self, seq: int, run_id: int, timeout_sec: float) -> Optional[dict[str, Any]]:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        latest: Optional[dict[str, Any]] = None
+        while time.monotonic() < deadline:
+            try:
+                message = self.socket.recv_json(flags=self.zmq.NOBLOCK)
+            except self.zmq.Again:
+                time.sleep(0.01)
+                continue
+            if not isinstance(message, dict):
+                continue
+            msg_seq = message.get("seq")
+            if msg_seq is None:
+                continue
+            try:
+                if int(msg_seq) != int(seq):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            msg_run = message.get("run_id")
+            if msg_run is not None:
+                try:
+                    if int(msg_run) != int(run_id):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            latest = message
+            return latest
+        return latest
 
     def close(self) -> None:
         self.socket.close(linger=0)
@@ -798,6 +873,11 @@ def run(args: argparse.Namespace) -> int:
             raise RuntimeError("--io_backend zmq requires --target_zmq so inferred targets go through the safety filter")
         node = ZmqRobotIO(args, camera_names)
     target_publisher = ZmqTargetPublisher(args.target_zmq, args.zmq_hwm) if args.target_zmq else None
+    safety_feedback = None
+    feedback_endpoint = str(getattr(args, "safety_feedback_zmq", "") or "").strip()
+    if target_publisher is not None and feedback_endpoint:
+        safety_feedback = ZmqSafetyFeedback(feedback_endpoint)
+        print(f"safety 过滤回执: {feedback_endpoint}")
     csv_handle = None
     csv_writer = None
     try:
@@ -884,29 +964,46 @@ def run(args: argparse.Namespace) -> int:
                     validate_target(previous_target, target, args)
 
                     print_action = str(getattr(args, "print_action", "target") or "target").lower()
+                    delta = target.astype(np.float64) - current_pose.astype(np.float64)
+                    delta[3:] = wrap_angle(delta[3:])
                     if print_action == "delta":
-                        delta = target.astype(np.float64) - current_pose.astype(np.float64)
-                        delta[3:] = wrap_angle(delta[3:])
-                        print(
-                            f"[{t + 1:04d}/{args.max_timesteps}] delta "
-                            f"{format_pose(delta.astype(np.float32))}"
-                        )
+                        step_text = f"delta {format_delta_xyz(delta)}"
                     else:
-                        print(f"[{t + 1:04d}/{args.max_timesteps}] target {format_pose(target)}")
+                        step_text = f"target {format_pose(target)}"
+
                     if csv_writer is not None:
                         csv_writer.writerow(
                             [f"infer_{t + 1:04d}", *[float(value) for value in target.tolist()]]
                         )
                         if csv_handle is not None:
                             csv_handle.flush()
+
+                    safety_text = ""
+                    wait_used = 0.0
                     if target_publisher is not None:
-                        target_publisher.send_target(t + 1, target, infer_run_id)
+                        sent = target_publisher.send_target(t + 1, target, infer_run_id)
+                        if not sent:
+                            safety_text = "safety=发送失败"
+                        elif safety_feedback is not None:
+                            wait_timeout = min(0.15, max(0.05, float(args.sleep_sec) * 0.7))
+                            wait_t0 = time.monotonic()
+                            feedback = safety_feedback.wait_for(
+                                t + 1, infer_run_id, wait_timeout
+                            )
+                            wait_used = time.monotonic() - wait_t0
+                            safety_text = format_safety_feedback(feedback)
                     elif args.execute and not node.move_absolute(target):
                         return 1
+
+                    if safety_text:
+                        print(f"[{t + 1:04d}/{args.max_timesteps}] {step_text}  {safety_text}")
+                    else:
+                        print(f"[{t + 1:04d}/{args.max_timesteps}] {step_text}")
                     previous_target = target
 
-                    if args.sleep_sec > 0:
-                        if quit_listener.interruptible_sleep(args.sleep_sec):
+                    remain_sleep = float(args.sleep_sec) - wait_used
+                    if remain_sleep > 0:
+                        if quit_listener.interruptible_sleep(remain_sleep):
                             print(
                                 f"[急停] 检测到按键 q，已在 step {t + 1}/{args.max_timesteps} 停止推理"
                             )
@@ -915,6 +1012,8 @@ def run(args: argparse.Namespace) -> int:
         finally:
             quit_listener.close()
     finally:
+        if safety_feedback is not None:
+            safety_feedback.close()
         if target_publisher is not None:
             target_publisher.close()
         if csv_handle is not None:
@@ -1014,7 +1113,12 @@ def parse_args() -> argparse.Namespace:
         "--print_action",
         default="target",
         choices=["target", "delta"],
-        help="infer 窗口逐步打印：target=绝对 TCP；delta=相对当前位姿的 x/y/z/rx/ry/rz",
+        help="infer 窗口逐步打印：target=绝对 TCP；delta=相对当前位姿的 dx/dy/dz(mm)",
+    )
+    parser.add_argument(
+        "--safety_feedback_zmq",
+        default="",
+        help="订阅 safety box 过滤回执的 ZMQ SUB endpoint；空=不显示过滤结果",
     )
     parser.add_argument(
         "--keyboard_stop",

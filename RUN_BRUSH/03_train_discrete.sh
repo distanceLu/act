@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # 三相机主线训练（pool+pool1+paper_aruco，无 scan_2d）
-# command-delta 离散 ACT；数据集见 constants.py 中该 task 的 dataset_dir
+# command-delta 离散 ACT；数据集由下方 DATASET_DIR 指定
 # - 不做 action 归一化（物理 m/rad）
-# - 训练时按维自动生成范围表，写入 {BRUSH_CKPT_DIR}/action_bin_bounds.csv
-# - 快速验证：默认只训 dz（其余 dx/dy/drx/dry/drz 的 CE loss 被 mask）
-# - 默认从 INIT_CKPT 热启动（只加载权重，优化器重新开始）
-# 可选：ACTION_BIN_TABLE=物理单位 CSV 覆盖自动表
+# - 每次从 DATASET_DIR 按维生成范围表，写入 {BRUSH_CKPT_DIR}/action_bin_bounds.csv
+# - 默认只训 dx/dy/dz（drx/dry/drz 的 CE loss 被 mask）
+# - 默认从头训；可显式设置 INIT_CKPT 热启动（但不导入旧 bin 范围）
 set -euo pipefail
 
 ROOT="/data/lcx_workspace"
@@ -19,18 +18,18 @@ if [[ -z "${BRUSH_CKPT_DIR:-}" ]]; then
 else
   export BRUSH_CKPT_DIR
 fi
-# 热启动权重；空字符串=从头训
-INIT_CKPT="${INIT_CKPT:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260812_161300/policy_last.ckpt}"
-# 离散 bin 表：未显式指定时，优先用 INIT_CKPT 同目录的 action_bin_bounds.csv
-ACTION_BIN_TABLE="${ACTION_BIN_TABLE:-}"
+# 默认从头训；如需热启动，显式设置 INIT_CKPT=/path/to/policy_*.ckpt
+INIT_CKPT="${INIT_CKPT:-}"
+# 离散 bin 表每次都从 DATASET_DIR 的全部 action 重新统计
 # 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP
 export USE_QPOS="${USE_QPOS:-0}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export ALLOW_OVERWRITE="${ALLOW_OVERWRITE:-0}"
-# 只对这些动作维算 CE/L1；空字符串=全维。默认 dz（仅 z 轴平移）
-ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dz}"
+# 只对这些动作维算 CE/L1；空字符串=全维。默认 dx,dy,dz
+ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dx,dy,dz}"
 
 TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
+DATASET_DIR="/data/lcx_workspace/outputs/hdf5/2026-08-17_18_dualpool_paper_cmd_delta"
 POLICY_CLASS="ACT"
 ACTION_TYPE="discrete"
 NUM_ACTION_BINS=256
@@ -56,25 +55,9 @@ if [[ -n "${INIT_CKPT}" && ! -f "${INIT_CKPT}" ]]; then
   echo "找不到热启动权重: ${INIT_CKPT}" >&2
   exit 1
 fi
-if [[ -z "${ACTION_BIN_TABLE}" && -n "${INIT_CKPT}" ]]; then
-  _init_dir="$(cd "$(dirname "${INIT_CKPT}")" && pwd)"
-  if [[ -f "${_init_dir}/action_bin_bounds.csv" ]]; then
-    ACTION_BIN_TABLE="${_init_dir}/action_bin_bounds.csv"
-  fi
-fi
-if [[ -n "${ACTION_BIN_TABLE}" && ! -f "${ACTION_BIN_TABLE}" ]]; then
-  echo "找不到物理范围覆盖表: ${ACTION_BIN_TABLE}" >&2
-  exit 1
-fi
-
 NO_QPOS_ARGS=()
 if [[ "${USE_QPOS}" != "1" ]]; then
   NO_QPOS_ARGS+=(--no_qpos)
-fi
-
-BIN_TABLE_ARGS=()
-if [[ -n "${ACTION_BIN_TABLE}" ]]; then
-  BIN_TABLE_ARGS+=(--action_bin_table "${ACTION_BIN_TABLE}")
 fi
 
 LOSS_DIM_ARGS=()
@@ -97,7 +80,7 @@ cd "${ACT_ROOT}"
 echo "=== 三相机离散 ACT 训练（无 scan_2d）==="
 echo "task=${TASK_NAME}"
 echo "cameras=pool pool1 paper_aruco"
-echo "dataset=/data/yanjie/act/brush_hdf5/2026-08-12_dualpool_paper_cmd_delta"
+echo "dataset=${DATASET_DIR}"
 echo "checkpoint=${BRUSH_CKPT_DIR}"
 echo "action = command_tcp[t+1] - actual_tcp[t]  (raw m/rad, no normalize)"
 if [[ -n "${INIT_CKPT}" ]]; then
@@ -105,11 +88,7 @@ if [[ -n "${INIT_CKPT}" ]]; then
 else
   echo "init_ckpt=(none, train from scratch)"
 fi
-if [[ -n "${ACTION_BIN_TABLE}" ]]; then
-  echo "action_bin_table_override=${ACTION_BIN_TABLE}"
-else
-  echo "action_bin_table=auto -> ${BRUSH_CKPT_DIR}/action_bin_bounds.csv"
-fi
+echo "action_bin_table=auto from ${DATASET_DIR} -> ${BRUSH_CKPT_DIR}/action_bin_bounds.csv"
 if [[ -n "${ACTION_LOSS_DIMS}" ]]; then
   echo "action_loss_dims=${ACTION_LOSS_DIMS}  (dx dy dz drx dry drz; others masked)"
 else
@@ -121,11 +100,11 @@ echo "epochs=${NUM_EPOCHS} batch=${BATCH_SIZE} lr=${LR} chunk=${CHUNK_SIZE} bins
 
 exec python3 imitate_episodes.py \
   --task_name "${TASK_NAME}" \
+  --dataset_dir "${DATASET_DIR}" \
   --ckpt_dir "${BRUSH_CKPT_DIR}" \
   --policy_class "${POLICY_CLASS}" \
   --action_type "${ACTION_TYPE}" \
   --num_action_bins "${NUM_ACTION_BINS}" \
-  "${BIN_TABLE_ARGS[@]}" \
   "${LOSS_DIM_ARGS[@]}" \
   "${INIT_CKPT_ARGS[@]}" \
   --kl_weight "${KL_WEIGHT}" \
