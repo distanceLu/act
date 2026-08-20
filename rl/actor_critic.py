@@ -8,7 +8,7 @@ Example:
         --save-video 
 """
 
-from __future__ import annotations
+from __future__ import annotations 
 
 import argparse
 import os
