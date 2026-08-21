@@ -97,6 +97,207 @@ ls /media/shugen/LcxDisk/yanjie/act/brush_hdf5/task0_only_46/episode_0.hdf5
 ls /mnt/data/lcx/data/maniskill/DrawTriangle-v1/motionplanning_act_hdf5/episode_0.hdf5
 ```
 
+### 2.1 当前毛笔原始数据打包为 HDF5（command-delta 三相机主线）
+
+`/data/lcx_workspace/outputs/data_collect/YYYY-MM-DD/HH-MM-SS/` 是原始采集目录，不能直接交给 `imitate_episodes.py`。每条有效 session 至少应包含：
+
+```text
+camera_pool/*.jpg
+camera_pool1/*.jpg
+camera_paper_aruco/*.jpg
+robot_state/robot_command_state.csv
+session_meta.json
+```
+
+当前主线不使用 `scan_2d`，相机及顺序固定为 `pool pool1 paper_aruco`。原始数据转换入口为：
+
+```text
+/data/lcx_workspace/act/scripts/convert_brush_command_delta_to_act_hdf5.py
+```
+
+转换后的监督目标为 6D 物理增量：
+
+```text
+action[t] = command_tcp[t+1] - actual_tcp[t]
+action = [dx, dy, dz, drx, dry, drz]
+```
+
+因此推理时必须使用 `target_pose = current_pose + predicted_delta`。
+
+转换路径通过参数指定，不需要修改 Python：
+
+| 参数 | 含义 |
+| --- | --- |
+| `--raw_dir` | `data_collect` 多日期根目录，或某一天目录 |
+| `--out_dir` | `episode_N.hdf5` 的输出目录 |
+| `--session_start` | 第一条 session，格式为 `YYYY-MM-DD/HH-MM-SS` |
+| `--session_end` | 最后一条 session |
+| `--cameras` | 写入 HDF5 的相机及顺序 |
+| `--overwrite` | 覆盖同编号 episode；建议每次使用新的输出目录 |
+| `--append` | 追加尚未打包的 session，不可与 `--overwrite` 同时使用 |
+
+例如，只打包 2026-08-19 和 2026-08-20：
+
+```bash
+cd /data/lcx_workspace/act
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate aloha
+
+python3 scripts/convert_brush_command_delta_to_act_hdf5.py \
+  --raw_dir /data/lcx_workspace/outputs/data_collect \
+  --out_dir /data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta \
+  --session_start 2026-08-19/00-00-00 \
+  --session_end 2026-08-20/23-59-59 \
+  --cameras pool pool1 paper_aruco \
+  --overwrite
+```
+
+当前两天应得到 `54 + 102 = 156` 个 episode。`2026-08-19/ink_reward_results` 不是示教 session；转换器会输出：
+
+```text
+SKIP missing command state: 2026-08-19/ink_reward_results
+```
+
+该目录不会写入 HDF5，也不会参与 SFT。转换后检查：
+
+```bash
+HDF5_DIR=/data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta
+
+find "$HDF5_DIR" -maxdepth 1 -type f -name 'episode_*.hdf5' | wc -l
+jq '{num_episodes, converted_count, skipped_count, cameras, task_ids, action_semantics}' \
+  "$HDF5_DIR/metadata.json"
+column -t -s, "$HDF5_DIR/quality_report.csv" | less -S
+```
+
+预期 `num_episodes=156`、`converted_count=156`、`task_ids=[0]`，相机为 `pool,pool1,paper_aruco`。检查时间对齐超过 50 ms 的轨迹：
+
+```bash
+awk -F, 'NR==1 || $13>0.05 || $15>0.05' \
+  "$HDF5_DIR/quality_report.csv" | column -t -s, | less -S
+```
+
+超过阈值可能只是首尾边界帧，也可能是同步异常，应在训练前人工检查。
+
+### 2.2 指定 SFT 的 HDF5 输入位置
+
+SFT/Behavior Cloning 入口是：
+
+```text
+/data/lcx_workspace/act/imitate_episodes.py
+```
+
+推荐使用 `--dataset_dir` 覆盖 `constants.py` 中的旧路径。程序会自动检测连续编号的 `episode_0.hdf5` 到 `episode_N.hdf5`，所以更换数据集通常不需要修改代码：
+
+```bash
+cd /data/lcx_workspace/act
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate aloha_ms
+
+CUDA_VISIBLE_DEVICES=0 python3 imitate_episodes.py \
+  --task_name brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta \
+  --dataset_dir /data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta \
+  --ckpt_dir /data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026-08-19_20_cmd_delta_discrete_sft \
+  --policy_class ACT \
+  --action_type discrete \
+  --num_action_bins 256 \
+  --kl_weight 10 \
+  --chunk_size 50 \
+  --hidden_dim 512 \
+  --dim_feedforward 3200 \
+  --batch_size 32 \
+  --num_epochs 1000 \
+  --save_every 200 \
+  --num_tasks 1 \
+  --lr 2e-5 \
+  --seed 0 \
+  --no_qpos
+```
+
+这里的 `task_name` 只提供 6D state、三相机列表和 `action_offset=0` 等模型配置；真正的数据位置由 `--dataset_dir` 决定。启动后必须看到：
+
+```text
+Dataset override: /data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta (156 episodes)
+```
+
+离散训练会根据数据自动统计 6 个动作维度的物理 bin 范围，并写入 `<ckpt_dir>/action_bin_bounds.csv`。不要照搬旧命令中的统一 `--action_bin_min -3.0 --action_bin_max 3.0`；command-delta 的平移单位是米、旋转单位是弧度，应使用逐维数据驱动范围。
+
+上述命令默认训练完整 6D action。如果只监督平移，可额外加入 `--action_loss_dims dx dy dz`，但这会使 `drx/dry/drz` 不参与 loss。当前推理会应用完整 6D delta；除非部署端明确固定 TCP 姿态，否则建议训练全部 6 维。
+
+`--no_qpos` 与当前三相机真机推理主线默认设置一致。若训练时去掉 `--no_qpos`，推理时也必须启用 qpos。
+
+相关输入位置：
+
+| 位置 | 作用 |
+| --- | --- |
+| `constants.py` 的 `BRUSH_2026_08_12_DUALPOOL_PAPER_CMD_DELTA_HDF5_DIR` | task 默认 HDF5 路径 |
+| `constants.py` 的 `brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta` | 相机、state_dim、action_offset 等配置 |
+| `RUN_BRUSH/03_train_discrete.sh` 的 `DATASET_DIR` | 快捷训练脚本的数据目录 |
+| `RUN_BRUSH/03_train_discrete.sh` 的 `CKPT_BASE` | 默认 checkpoint 前缀 |
+| `scripts/convert_brush_dualpool_paper_cmd_delta.sh` 的 `BRUSH_RAW_DIR`、`BRUSH_HDF5_OUT` | 转换封装脚本输入输出，可由环境变量覆盖 |
+
+当前 `RUN_BRUSH/03_train_discrete.sh` 的 `DATASET_DIR` 指向已有的 2026-08-19 数据目录。训练其他日期时不要直接无参数运行，推荐显式使用 `imitate_episodes.py --dataset_dir ...`。
+
+### 2.3 2026-08-19/20 打包后自动训练
+
+下面的流水线每次创建带时间戳的新目录，先转换并校验 156 个 episode，校验成功后才开始 SFT：
+
+```bash
+cd /data/lcx_workspace/act
+source "$(conda info --base)/etc/profile.d/conda.sh"
+
+RUN_TAG="$(date +%Y%m%d_%H%M%S)"
+RAW_DIR=/data/lcx_workspace/outputs/data_collect
+HDF5_DIR="/data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta_$RUN_TAG"
+CKPT_DIR="/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026-08-19_20_cmd_delta_discrete_sft_$RUN_TAG"
+
+echo "HDF5 output: $HDF5_DIR"
+echo "checkpoint output: $CKPT_DIR"
+
+conda activate aloha &&
+python3 scripts/convert_brush_command_delta_to_act_hdf5.py \
+  --raw_dir "$RAW_DIR" \
+  --out_dir "$HDF5_DIR" \
+  --session_start 2026-08-19/00-00-00 \
+  --session_end 2026-08-20/23-59-59 \
+  --cameras pool pool1 paper_aruco \
+  --overwrite &&
+EPISODES="$(find "$HDF5_DIR" -maxdepth 1 -type f -name 'episode_*.hdf5' | wc -l)" &&
+echo "converted episodes: $EPISODES" &&
+test "$EPISODES" -eq 156 &&
+jq -e '
+  .num_episodes == 156 and
+  .converted_count == 156 and
+  .cameras == ["pool", "pool1", "paper_aruco"] and
+  .task_ids == [0] and
+  .action_semantics == "command_tcp_delta_from_actual"
+' "$HDF5_DIR/metadata.json" >/dev/null &&
+echo "HDF5 validation passed; starting SFT" &&
+conda activate aloha_ms &&
+mkdir -p "$CKPT_DIR" &&
+CUDA_VISIBLE_DEVICES=0 python3 imitate_episodes.py \
+  --task_name brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta \
+  --dataset_dir "$HDF5_DIR" \
+  --ckpt_dir "$CKPT_DIR" \
+  --policy_class ACT \
+  --action_type discrete \
+  --num_action_bins 256 \
+  --kl_weight 10 \
+  --chunk_size 50 \
+  --hidden_dim 512 \
+  --dim_feedforward 3200 \
+  --batch_size 32 \
+  --num_epochs 1000 \
+  --save_every 200 \
+  --num_tasks 1 \
+  --lr 2e-5 \
+  --seed 0 \
+  --no_qpos
+```
+
+建议先执行 `tmux new -s brush_pack_train_0819_20`，再粘贴流水线。按 `Ctrl+B`、再按 `D` 可离开；使用 `tmux attach -t brush_pack_train_0819_20` 重新进入。
+
+训练输出包括 `policy_best.ckpt`、`policy_last.ckpt`、`dataset_stats.pkl`、`action_bin_bounds.csv`、`tensorboard/` 和训练曲线。
+
 ---
 
 ## 3. 连续动作模仿学习

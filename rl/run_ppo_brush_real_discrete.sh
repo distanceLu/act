@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 真机离散 ACT 的 PPO 更新入口（由 RUN_BRUSH/06_rl_real_discrete.sh 在 infer 窗口调用）。
 # 观测/动作/reset 与 02_infer_discrete.sh 一致；PPO replay 与 ppo_draw_triangle_discrete_replay.py 一致。
-# replan_interval=0：后台推理就绪即切换 chunk，只用已执行前缀算 PPO；GAE 在 episode 结束时计算。
+# replan_interval=chunk_size：与 02 一致完整执行 chunk；0 才启用后台自适应重规划。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,14 +23,14 @@ CMD=(
   --device "${INFER_DEVICE:-cuda}"
   --task_id "${INFER_TASK_ID:-0}"
   --chunk_size "${INFER_CHUNK_SIZE:-50}"
-  --replan_interval "${RL_REPLAN_INTERVAL:-0}"
+  --replan_interval "${RL_REPLAN_INTERVAL:-${INFER_CHUNK_SIZE:-50}}"
   --max_timesteps "${INFER_MAX_TIMESTEPS:-300}"
   --discrete_decode "${INFER_DISCRETE_DECODE:-sample}"
   --discrete_temperature "${INFER_DISCRETE_TEMPERATURE:-1.0}"
   --observation_timeout_sec "${INFER_OBSERVATION_TIMEOUT_SEC:-60}"
   --sleep_sec "${INFER_SLEEP_SEC:-0.18}"
   --target_delta_gain "${INFER_TARGET_DELTA_GAIN:-1}"
-  --max_amplified_step_m "${INFER_MAX_AMPLIFIED_STEP:-0.01}"
+  --max_amplified_step_m "${INFER_MAX_AMPLIFIED_STEP:-0.05}"
   --print_action "${INFER_PRINT_ACTION:-delta}"
   --record_targets_csv "${INFER_RECORD_CSV:-/tmp/ppo_brush_real_discrete.csv}"
   --total_episodes "${RL_TOTAL_EPISODES:-12}"
@@ -49,6 +49,19 @@ CMD=(
   --reset_settle_sec "${INFER_RESET_SETTLE_SEC:-2}"
   --keyboard_z_step_m "${RL_KEYBOARD_Z_STEP_M:-0.005}"
   --keyboard_penalty="${RL_KEYBOARD_PENALTY:--1.0}"
+  --visual_reward_roi "${RL_VISUAL_REWARD_ROI:-250,180,1400,300}"
+  --visual_reference_frame "${RL_VISUAL_REFERENCE_FRAME:-1}"
+  --visual_median_window "${RL_VISUAL_MEDIAN_WINDOW:-5}"
+  --visual_search_samples "${RL_VISUAL_SEARCH_SAMPLES:-12}"
+  --visual_overflow_coef "${RL_VISUAL_OVERFLOW_COEF:-0.3}"
+  --visual_lateral_tolerance_ratio "${RL_VISUAL_LATERAL_TOLERANCE_RATIO:-0.5}"
+  --visual_contact_radius_ratio "${RL_VISUAL_CONTACT_RADIUS_RATIO:-0.5}"
+  --visual_max_connect_gap_frames "${RL_VISUAL_MAX_CONNECT_GAP_FRAMES:-3}"
+  --visual_ink_min_darkening "${RL_VISUAL_INK_MIN_DARKENING:-35}"
+  --visual_ink_max_gray "${RL_VISUAL_INK_MAX_GRAY:-55}"
+  --visual_ink_persistence_frames "${RL_VISUAL_INK_PERSISTENCE_FRAMES:-2}"
+  --visual_overflow_margin_ratio "${RL_VISUAL_OVERFLOW_MARGIN_RATIO:-1.0}"
+  --visual_brush_exclusion_radius_ratio "${RL_VISUAL_BRUSH_EXCLUSION_RADIUS_RATIO:-2.0}"
   --ros_domain_id "${ROS_DOMAIN_ID:-9}"
 )
 
@@ -67,8 +80,17 @@ fi
 if [[ "${RL_RECORD_WORLD_MODEL:-1}" == "1" ]]; then
   CMD+=(--record_world_model)
 fi
+if [[ "${RL_VISUAL_REWARD:-0}" == "1" ]]; then
+  CMD+=(--visual_reward)
+fi
+if [[ -n "${RL_VISUAL_TEMPLATE_REPORT:-}" ]]; then
+  CMD+=(--visual_template_report "${RL_VISUAL_TEMPLATE_REPORT}")
+fi
 if [[ "${RL_PROMPT_RESET:-0}" == "1" ]]; then
   CMD+=(--prompt_reset)
+fi
+if [[ "${RL_TASK_BOUNDARY_PROMPT:-0}" == "1" ]]; then
+  CMD+=(--task_boundary_prompt)
 fi
 if [[ -n "${RL_RESUME:-}" ]]; then
   CMD+=(--resume "${RL_RESUME}")

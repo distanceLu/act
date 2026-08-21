@@ -18,7 +18,7 @@ source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate aloha_ms
 
 TASK_NAME="${BRUSH_TASK_NAME:-brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta}"
-CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_sft_xyz_scratch_20260818_164913}"
+CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260820_115158/}"
 CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
 EVAL_RAW_SESSION="${EVAL_RAW_SESSION:-/data/lcx_workspace/outputs/data_collect/2026-08-18/11-30-24}"
 EVAL_HDF5_DIR="${EVAL_HDF5_DIR:-/data/lcx_workspace/outputs/hdf5/eval_2026-08-18_11-30-24}"

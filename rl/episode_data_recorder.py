@@ -175,12 +175,33 @@ class EpisodeDataRecorder:
             + self._values(next_obs_pose, self.pose_dim)
         )
 
-    def close(self) -> None:
+    def flush(self) -> None:
+        if not self._closed:
+            self._transition_handle.flush()
+
+    def _mark_last_transition_done(self) -> None:
+        with self.transition_csv.open("r", newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            fields = list(reader.fieldnames or [])
+            rows = list(reader)
+        if not rows or "done" not in fields:
+            return
+        rows[-1]["done"] = "1"
+        temp = self.transition_csv.with_suffix(self.transition_csv.suffix + ".tmp")
+        with temp.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        temp.replace(self.transition_csv)
+
+    def close(self, *, final_transition_done: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
         self._transition_handle.flush()
         self._transition_handle.close()
+        if final_transition_done:
+            self._mark_last_transition_done()
         cmd = [
             sys.executable, str(self.frames_to_video_script), str(self.session_dir),
             "--width", "400", "--height", "320",

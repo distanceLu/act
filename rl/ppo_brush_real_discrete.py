@@ -6,15 +6,17 @@ Infer / reset I/O matches ``RUN_BRUSH/02_infer_discrete.sh``:
   physical per-dim bins, delta TCP, infer-reset.
 PPO replay / clipped loss matches ``rl/ppo_draw_triangle_discrete_replay.py``.
 
-Replan is inference-limited (``--replan_interval 0``): the policy still
-samples a full chunk, a background thread immediately infers the next chunk
-from the latest observation, and as soon as it is ready the remaining
-unexecuted steps of the old chunk are discarded. PPO uses only the executed
-prefix (mask). GAE is computed when a full episode ends.
+By default a complete ACT chunk is executed before the next policy forward,
+matching ``02_infer_discrete.sh``. The old inference-limited behavior remains
+available with ``--replan_interval 0``: a background forward can then replace
+the unexecuted suffix of the current chunk. PPO uses only the executed prefix
+(mask). GAE is computed when a full episode ends.
 
-Keyboard (infer 窗口):
-    ↑ / ↓ 控制 TCP Z；该宏步 reward = keyboard_penalty，否则 0。
-  q 急停本轮并结束训练。
+Reward:
+    ``trajectory_rec`` scores coverage/overflow after every recorded episode;
+    incremental visual scores are aligned to ACT macro steps before GAE.
+    Legacy keyboard intervention reward remains available only when visual
+    reward is disabled.
 
 Example (ROS stack already up via 06_rl_real_discrete.sh):
     python3 rl/ppo_brush_real_discrete.py \\
@@ -34,10 +36,12 @@ import shutil
 import subprocess
 import sys
 import termios
+import tempfile
 import threading
 import time
 import tty
 from collections import deque
+from dataclasses import replace
 from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +77,12 @@ def default_auto_welding_setup() -> str:
 
 import infer_brush_robot as infer  # noqa: E402
 from episode_data_recorder import EpisodeDataRecorder  # noqa: E402
+from brush_visual_reward import (  # noqa: E402
+    BrushVisualRewardConfig,
+    parse_roi,
+    rewrite_transition_rewards,
+    score_recorded_episode,
+)
 from ppo_gradient_accum import accumulated_ppo_update  # noqa: E402
 from policy import decode_discrete_bin_indices  # noqa: E402
 from utils import resolve_action_denorm_stats  # noqa: E402
@@ -822,8 +832,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--replan_interval",
         type=int,
-        default=0,
-        help="0=推理就绪即切换(不定长前缀)；>0 时还限制单 chunk 最多执行这么多步",
+        default=50,
+        help="chunk_size=与标准 infer 一致完整执行 chunk；0=推理就绪即切换；其他正数=固定执行该前缀长度",
     )
     parser.add_argument("--max_timesteps", type=int, default=300)
     parser.add_argument("--kl_weight", type=int, default=10)
@@ -853,6 +863,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--record_targets_csv", default="/tmp/ppo_brush_real_discrete.csv")
     parser.add_argument("--record_world_model", action="store_true")
+    parser.add_argument("--visual_reward", action="store_true",
+                        help="replace keyboard reward with trajectory_rec coverage/overflow")
+    parser.add_argument("--visual_reward_roi", default="250,180,1400,300")
+    parser.add_argument("--visual_reference_frame", type=int, default=1)
+    parser.add_argument("--visual_median_window", type=int, default=5)
+    parser.add_argument("--visual_search_samples", type=int, default=12)
+    parser.add_argument("--visual_overflow_coef", type=float, default=0.3)
+    parser.add_argument("--visual_lateral_tolerance_ratio", type=float, default=0.5)
+    parser.add_argument("--visual_contact_radius_ratio", type=float, default=0.5)
+    parser.add_argument("--visual_max_connect_gap_frames", type=int, default=3)
+    parser.add_argument("--visual_ink_min_darkening", type=int, default=35)
+    parser.add_argument("--visual_ink_max_gray", type=int, default=55)
+    parser.add_argument("--visual_ink_persistence_frames", type=int, default=2)
+    parser.add_argument("--visual_overflow_margin_ratio", type=float, default=1.0)
+    parser.add_argument("--visual_brush_exclusion_radius_ratio", type=float, default=2.0)
+    parser.add_argument("--visual_template_report", default="")
 
     parser.add_argument(
         "--total_episodes",
@@ -899,6 +925,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reset_first", action="store_true", default=True)
     parser.add_argument("--no_reset_first", action="store_true")
     parser.add_argument("--prompt_reset", action="store_true", help="Enter=reset / c=skip / q=quit, like infer auto_loop")
+    parser.add_argument(
+        "--task_boundary_prompt",
+        action="store_true",
+        help="每 max_timesteps 步阻塞等待 c/d；d 开启新任务但保持末端位姿",
+    )
     parser.add_argument("--skip_reset", action="store_true")
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--ros_domain_id", default="9")
@@ -966,8 +997,9 @@ def to_infer_args(args: argparse.Namespace) -> argparse.Namespace:
         max_timesteps=args.max_timesteps,
         sleep_sec=args.sleep_sec,
         observation_timeout_sec=args.observation_timeout_sec,
-        max_step_m=0.25,
-        max_step_rad=0.5,
+        # Match infer_brush_robot.py defaults used by 02_infer_discrete.sh.
+        max_step_m=0.01,
+        max_step_rad=0.05,
         allow_large_steps=False,
         debug_chunk=True,
         record_targets_csv=args.record_targets_csv,
@@ -1004,6 +1036,25 @@ def build_qpos_image(
 def wait_observation(node: Any, timeout_sec: float) -> None:
     node.trigger_scan_capture()
     node.wait_for_observation(timeout_sec)
+
+
+def validate_visual_reward_frame(
+    images: dict[str, np.ndarray], config: BrushVisualRewardConfig
+) -> tuple[int, int]:
+    """Fail before robot motion when the calibrated ROI cannot fit the paper frame."""
+    frame = images.get("paper_aruco")
+    if frame is None or np.asarray(frame).ndim < 2:
+        raise RuntimeError("视觉 reward 缺少 paper_aruco 图像")
+    height, width = np.asarray(frame).shape[:2]
+    x, y, roi_width, roi_height = config.roi
+    if x + roi_width > width or y + roi_height > height:
+        raise RuntimeError(
+            f"视觉 reward ROI {config.roi} 超出 paper_aruco payload {width}x{height}。"
+            "当前 ROI 按 1920x1080 标定；请先执行 "
+            "act/RUN_BRUSH/06_rl_real_discrete.sh kill，再重新 run，"
+            "并确认 bridge 日志包含 payload=1920x1080。"
+        )
+    return width, height
 
 
 def run_infer_reset(args: argparse.Namespace) -> int:
@@ -1065,6 +1116,56 @@ def prompt_reset_or_quit() -> str:
     if answer.lower() == "c":
         return "c"
     return "reset"
+
+
+def prompt_task_boundary() -> str:
+    """Block at an episode boundary until the operator enters c or d."""
+    print("输入c或者d", flush=True)
+    print("[task] c=继续当前任务；d=开启新任务并保持当前末端位姿", flush=True)
+    if sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            while True:
+                raw = os.read(fd, 1)
+                answer = raw.decode("utf-8", errors="ignore").lower()
+                if answer in ("c", "d"):
+                    print(f"[task] selected={answer}", flush=True)
+                    return answer
+                print("输入c或者d", flush=True)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    while True:
+        try:
+            answer = input().strip().lower()
+        except EOFError as error:
+            raise RuntimeError("等待输入c或者d时 stdin 已关闭") from error
+        if answer in ("c", "d"):
+            return answer
+        print("输入c或者d", flush=True)
+
+
+def append_episode_to_visual_session(
+    cumulative_session_dir: Path,
+    episode_session_dir: Path,
+    frame_offset: int,
+    *,
+    skip_initial_frame: bool,
+) -> int:
+    """Append one episode as ordered symlinks without duplicating image data."""
+    source_dir = Path(episode_session_dir) / "camera_paper_aruco"
+    sources = sorted(source_dir.glob("*.jpg"))
+    if not sources:
+        raise RuntimeError(f"visual episode has no paper frames: {source_dir}")
+    if skip_initial_frame:
+        sources = sources[1:]
+    target_dir = Path(cumulative_session_dir) / "camera_paper_aruco"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for index, source in enumerate(sources, frame_offset + 1):
+        target = target_dir / f"{index:012d}.jpg"
+        target.symlink_to(source.resolve())
+    return frame_offset + len(sources)
 
 
 def copy_infer_sidecar_files(ckpt_dir: Path, output_dir: Path) -> None:
@@ -1172,6 +1273,43 @@ def main() -> int:
         raise ValueError("--collect_episodes_per_cycle must be positive")
     if args.total_episodes <= args.replay_warmup_episodes:
         raise ValueError("--total_episodes must be > --replay_warmup_episodes")
+    if args.visual_reward and not args.record_world_model:
+        raise ValueError("--visual_reward requires --record_world_model for full episode frames")
+    if args.visual_reference_frame <= 0:
+        raise ValueError("--visual_reference_frame must be positive")
+    if args.visual_median_window <= 0 or args.visual_search_samples < 2:
+        raise ValueError("visual median/search parameters must be positive")
+    if args.visual_overflow_coef < 0:
+        raise ValueError("--visual_overflow_coef must be non-negative")
+    if args.visual_lateral_tolerance_ratio <= 0 or args.visual_contact_radius_ratio <= 0:
+        raise ValueError("visual tolerance/radius ratios must be positive")
+    if args.visual_max_connect_gap_frames <= 0:
+        raise ValueError("--visual_max_connect_gap_frames must be positive")
+    if not 0 <= args.visual_ink_min_darkening <= 255 or not 0 <= args.visual_ink_max_gray <= 255:
+        raise ValueError("visual ink thresholds must be in 0..255")
+    if args.visual_ink_persistence_frames <= 0:
+        raise ValueError("--visual_ink_persistence_frames must be positive")
+    if args.visual_overflow_margin_ratio <= 0 or args.visual_brush_exclusion_radius_ratio < 0:
+        raise ValueError("visual overflow margin must be positive and brush exclusion non-negative")
+    if args.task_boundary_prompt and args.prompt_reset:
+        raise ValueError("--task_boundary_prompt and --prompt_reset cannot be used together")
+
+    visual_reward_config = BrushVisualRewardConfig(
+        roi=parse_roi(args.visual_reward_roi),
+        reference_frame=args.visual_reference_frame,
+        median_window=args.visual_median_window,
+        search_samples=args.visual_search_samples,
+        overflow_coef=args.visual_overflow_coef,
+        lateral_tolerance_ratio=args.visual_lateral_tolerance_ratio,
+        contact_radius_ratio=args.visual_contact_radius_ratio,
+        max_connect_gap_frames=args.visual_max_connect_gap_frames,
+        ink_min_darkening=args.visual_ink_min_darkening,
+        ink_max_gray=args.visual_ink_max_gray,
+        ink_persistence_frames=args.visual_ink_persistence_frames,
+        overflow_margin_ratio=args.visual_overflow_margin_ratio,
+        brush_exclusion_radius_ratio=args.visual_brush_exclusion_radius_ratio,
+        template_report=(Path(args.visual_template_report) if args.visual_template_report else None),
+    )
 
     estimated_optimizer_steps = ceil(
         (args.total_episodes - args.replay_warmup_episodes) / args.collect_episodes_per_cycle
@@ -1192,22 +1330,24 @@ def main() -> int:
     camera_names = meta["camera_names"]
     state_dim = int(meta["state_dim"])
     chunk_size = int(meta["policy_config"]["num_queries"])
+    adaptive_replan = int(args.replan_interval) == 0
     max_execute = int(args.replan_interval) if int(args.replan_interval) > 0 else chunk_size
     if max_execute > chunk_size:
         raise ValueError(f"--replan_interval ({max_execute}) > chunk_size ({chunk_size})")
-    min_buffer = int(args.replay_warmup_episodes) * int(args.max_timesteps)
+    max_macros_per_episode = args.max_timesteps if adaptive_replan else ceil(args.max_timesteps / max_execute)
+    min_buffer = int(args.replay_warmup_episodes) * int(max_macros_per_episode)
     if args.replay_buffer_size < min_buffer:
         print(
             f"WARNING: replay_buffer_size={args.replay_buffer_size} < "
-            f"warmup_episodes*max_timesteps={min_buffer}，"
-            f"已把 buffer 扩到 {min_buffer} 以免 4 轮 warmup 被 FIFO 冲掉"
+            f"warmup_episodes*max_macros_per_episode={min_buffer}，"
+            f"已把 buffer 扩到 {min_buffer} 以免 warmup 被 FIFO 冲掉"
         )
         args.replay_buffer_size = min_buffer
-    min_macro_budget = int(args.total_episodes) * int(args.max_timesteps)
+    min_macro_budget = int(args.total_episodes) * int(max_macros_per_episode)
     if args.total_timesteps < min_macro_budget:
         print(
             f"WARNING: total_timesteps={args.total_timesteps} < "
-            f"total_episodes*max_timesteps={min_macro_budget}（k=1 最坏），"
+            f"total_episodes*max_macros_per_episode={min_macro_budget}，"
             f"已把宏步上限改到 {min_macro_budget}，否则 warmup 可能填不满"
         )
         args.total_timesteps = min_macro_budget
@@ -1253,8 +1393,11 @@ def main() -> int:
     node = infer.ZmqRobotIO(infer_args, camera_names)
     publisher = infer.ZmqTargetPublisher(args.target_zmq, 1)
     writer = maybe_writer(output_dir)
-    live_keys = (not args.prompt_reset) and (args.keyboard_stop or args.keyboard_z_step_m != 0)
-    keys = StdinControlListener(enabled=live_keys)
+    live_intervention = (not args.visual_reward) and (not args.prompt_reset) and (
+        args.keyboard_z_step_m != 0
+    )
+    keys = StdinControlListener(enabled=live_intervention)
+    quit_listener = infer.StdinQuitListener(enabled=args.keyboard_stop and not keys.enabled)
     stop_training = False
     sampler = AsyncChunkSampler(
         agent,
@@ -1265,11 +1408,35 @@ def main() -> int:
         deterministic=(args.discrete_decode == "argmax"),
     )
     active_episode_recorder: EpisodeDataRecorder | None = None
+    visual_task_id = 0
+    task_transition_macro_ids: list[int] = []
+    task_internal_len = 0
+    task_macro_len = 0
+    task_segment_id = 1
+    task_episode_dirs: list[Path] = []
+    task_visual_session_dir: Path | None = None
+    task_visual_frame_count = 0
 
     try:
         node.wait_for_ready()
+        if args.visual_reward:
+            paper_width, paper_height = validate_visual_reward_frame(
+                node.latest_images, visual_reward_config
+            )
+            print(f"视觉 reward 预检通过: paper_aruco={paper_width}x{paper_height}")
         if args.record_world_model:
-            print(f"每个 episode 独立保存数据+视频: {Path(args.episode_record_root)}")
+            recording_scope = (
+                "每个300步 episode 独立保存目录/视频，视觉状态跨目录累计"
+                if args.task_boundary_prompt
+                else "每个 episode 独立保存数据+视频"
+            )
+            print(f"{recording_scope}: {Path(args.episode_record_root)}")
+        if args.visual_reward:
+            print(
+                "视觉 reward: trajectory_rec；"
+                f"ROI={visual_reward_config.roi} coverage-overflow*{visual_reward_config.overflow_coef:g}；"
+                "episode 结束后回填逐步增量 reward，再计算 GAE"
+            )
         print(f"已加载策略: {Path(args.ckpt_dir) / args.ckpt_name}")
         print(f"RL 权重保存目录: {output_dir}  （不覆盖原始 ckpt）")
         print(f"  - {output_dir / 'policy_last.ckpt'}  可直接给 02_infer_discrete.sh 推理")
@@ -1284,22 +1451,34 @@ def main() -> int:
             f"collect_episodes/cycle={args.collect_episodes_per_cycle} lr={args.learning_rate} "
             f"max_timesteps={args.max_timesteps}"
         )
-        print(
-            f"replan: adaptive (新 chunk 就绪即丢弃旧剩余)，chunk={chunk_size} "
-            f"max_execute={max_execute}；GAE 在整轮 episode 结束时计算"
+        replan_text = (
+            "adaptive（新 chunk 就绪即丢弃旧剩余）"
+            if adaptive_replan
+            else f"fixed-prefix={max_execute}（chunk_size 时与 02 infer 一致）"
         )
+        print(f"replan: {replan_text}，chunk={chunk_size}；GAE 在整轮 episode 结束时计算")
+        if args.task_boundary_prompt:
+            print(
+                f"任务分段模式：每 {args.max_timesteps} 内部步暂停；"
+                "c=同任务续写且累计视觉 reward，d=新任务并保持当前末端位姿"
+            )
         print(
             f"reset: Z∈[{args.reset_lift_z_min_m},{args.reset_lift_z_max_m}]m "
             f"xy≤{args.reset_xy_jitter_m}m settle={args.reset_settle_sec}s"
         )
         if keys.enabled:
+            reward_note = (
+                "reward 仍由视觉算法计算" if args.visual_reward
+                else f"有方向键则该宏步 reward={args.keyboard_penalty}，否则 0"
+            )
             print(
-                f"键盘优先于当前一步策略（请聚焦弹出的 PPO 键盘干预窗口；无 DISPLAY 时聚焦 infer 终端）：↑/w=+Z {args.keyboard_z_step_m * 1000:.1f}mm，"
-                f"↓/s=-Z {args.keyboard_z_step_m * 1000:.1f}mm；该步不发推理动作，只动 Z，下一步恢复推理。"
-                f"有方向键则该宏步 reward={args.keyboard_penalty}，否则 0；q=急停并结束训练",
+                f"键盘优先于当前一步策略：↑/w=+Z {args.keyboard_z_step_m * 1000:.1f}mm，"
+                f"↓/s=-Z；{reward_note}；q=急停并结束训练",
                 flush=True,
             )
-        elif not sys.stdin.isatty():
+        elif quit_listener.enabled:
+            print("键盘急停已启用：在 infer 窗口按 q 立即停止推理和训练")
+        elif not sys.stdin.isatty() and not args.visual_reward:
             print("WARNING: stdin 不是 TTY，键盘 Z 控制不可用，宏步 reward 恒为 0")
 
         if args.reset_first:
@@ -1358,7 +1537,7 @@ def main() -> int:
         def consume_keys() -> tuple[float, bool, bool]:
             dz = 0.0
             keyboard_hit = False
-            quit_hit = False
+            quit_hit = quit_listener.poll_quit()
             for event in keys.poll_events():
                 if event == StdinControlListener.QUIT:
                     quit_hit = True
@@ -1408,6 +1587,9 @@ def main() -> int:
                 target = infer.apply_target_delta_gain(target, previous_target, infer_args, runtime)
             infer.validate_target(previous_target, target, infer_args)
             pending_reward = float(args.keyboard_penalty) if keyboard_hit else 0.0
+            reward_text = (
+                "visual_pending" if args.visual_reward else f"{pending_reward:.3f}"
+            )
             if args.print_action == "delta":
                 delta = target.astype(np.float64) - current.astype(np.float64)
                 delta[3:] = infer.wrap_angle(delta[3:])
@@ -1419,7 +1601,7 @@ def main() -> int:
             skipped = "  skip_policy" if manual_commanded else ""
             print(
                 f"[{episode_internal_len + 1:04d}/{args.max_timesteps}] {kind} {pose_text}  "
-                f"reward={pending_reward:.3f}{skipped}",
+                f"reward={reward_text}{skipped}",
                 flush=True,
             )
             send_target(target)
@@ -1456,7 +1638,9 @@ def main() -> int:
                 action_source,
             )
 
-        def finish_episode(quit_hit: bool) -> None:
+        def finish_episode(
+            quit_hit: bool, *, start_new_task: bool = True
+        ) -> None:
             nonlocal previous_target, next_qpos, next_image, next_obs_timestamp_us
             nonlocal episode_id, episode_return, episode_macro_len, episode_internal_len
             nonlocal infer_run_id, seq, pending_keyboard_dz, pending_keyboard_source
@@ -1481,6 +1665,12 @@ def main() -> int:
             if quit_hit:
                 print("[急停] 已结束本轮并停止训练")
                 stop_training = True
+            elif args.task_boundary_prompt:
+                task_action = "d 新任务" if start_new_task else "c 继续当前任务"
+                print(
+                    f"[reset] skip physical reset: {task_action}，保持当前末端位姿",
+                    flush=True,
+                )
             elif args.prompt_reset:
                 choice = prompt_reset_or_quit()
                 if choice == "q":
@@ -1549,15 +1739,69 @@ def main() -> int:
             )
             return n
 
+        def apply_visual_result(
+            visual_result: Any,
+            task_transition_macro_ids: list[int],
+            ep_rewards: list[float],
+            ep_global_steps: list[int],
+            macro_offset: int,
+            context: str,
+        ) -> float:
+            expected_macros = macro_offset + len(ep_rewards)
+            if len(visual_result.macro_rewards) != expected_macros:
+                raise RuntimeError(
+                    "visual cumulative macro reward alignment mismatch: "
+                    f"{len(visual_result.macro_rewards)} != {expected_macros}"
+                )
+            ep_rewards[:] = visual_result.macro_rewards[macro_offset:expected_macros]
+            macro_last_step: dict[int, int] = {}
+            for step_id, macro_id in enumerate(task_transition_macro_ids):
+                macro_last_step[macro_id] = step_id
+            for local_macro_id, reward in enumerate(ep_rewards):
+                task_macro_id = macro_offset + local_macro_id
+                metric = visual_result.step_metrics[macro_last_step[task_macro_id]]
+                log_step = ep_global_steps[local_macro_id]
+                if writer is not None:
+                    writer.add_scalar("charts/step_reward", reward, log_step)
+                    writer.add_scalar("charts/coverage", metric["coverage"], log_step)
+                    writer.add_scalar("charts/converge", metric["converge"], log_step)
+                    writer.add_scalar("charts/overflow", metric["overflow"], log_step)
+                    writer.add_scalar(
+                        "charts/overflow_paint_ratio",
+                        metric["overflow_paint_ratio"],
+                        log_step,
+                    )
+                    writer.add_scalar("charts/visual_score", metric["score"], log_step)
+                print(
+                    f"[VISUAL] {context} episode={episode_id} "
+                    f"macro={local_macro_id + 1} task_macro={task_macro_id + 1} "
+                    f"reward={reward:+.6f} coverage={metric['coverage']:.4f} "
+                    f"overflow={metric['overflow']:.4f} score={metric['score']:.4f}",
+                    flush=True,
+                )
+            final = visual_result.final_metrics
+            print(
+                f"[VISUAL] {context} final coverage={final['coverage']:.4f} "
+                f"overflow={final['overflow']:.4f} score={final['score']:.4f} "
+                f"report={visual_result.score_report}",
+                flush=True,
+            )
+            return float(sum(ep_rewards))
+
         def collect_one_episode() -> int:
+            nonlocal visual_reward_config
             nonlocal global_step, next_qpos, next_image, previous_target
             nonlocal episode_return, episode_macro_len, stop_training
+            nonlocal visual_task_id, task_internal_len, task_macro_len, task_segment_id
+            nonlocal task_transition_macro_ids, task_episode_dirs
+            nonlocal task_visual_session_dir, task_visual_frame_count
 
             ep_qpos: list[torch.Tensor] = []
             ep_images: list[torch.Tensor] = []
             ep_actions: list[torch.Tensor] = []
             ep_logprobs: list[torch.Tensor] = []
             ep_rewards: list[float] = []
+            ep_global_steps: list[int] = []
             nonlocal active_episode_recorder
             ep_values: list[torch.Tensor] = []
             ep_executed: list[int] = []
@@ -1573,6 +1817,8 @@ def main() -> int:
             current_pose = node.latest_pose.copy()
             current_obs_timestamp_us = int(next_obs_timestamp_us)
             if args.record_world_model:
+                if active_episode_recorder is not None:
+                    raise RuntimeError("previous episode recorder is still active")
                 active_episode_recorder = EpisodeDataRecorder(
                     Path(args.episode_record_root),
                     episode_id=episode_id,
@@ -1588,6 +1834,18 @@ def main() -> int:
                         "image_width": args.image_width,
                         "image_height": args.image_height,
                         "max_timesteps": args.max_timesteps,
+                        "mode": "ppo_real_episode",
+                        "task_boundary_mode": bool(args.task_boundary_prompt),
+                        "visual_task_id": visual_task_id,
+                        "reward_source": "trajectory_rec_visual" if args.visual_reward else "keyboard",
+                        "visual_reward_roi": list(visual_reward_config.roi),
+                        "visual_overflow_coef": visual_reward_config.overflow_coef,
+                        "visual_overflow_mode": "target_pill_pixel_area",
+                        "visual_ink_min_darkening": visual_reward_config.ink_min_darkening,
+                        "visual_ink_max_gray": visual_reward_config.ink_max_gray,
+                        "visual_ink_persistence_frames": visual_reward_config.ink_persistence_frames,
+                        "visual_overflow_margin_ratio": visual_reward_config.overflow_margin_ratio,
+                        "visual_brush_exclusion_radius_ratio": visual_reward_config.brush_exclusion_radius_ratio,
                     },
                 )
                 active_episode_recorder.record_observation(
@@ -1615,6 +1873,7 @@ def main() -> int:
                     if not execution.stepped:
                         break
                     executed_len += 1
+                    task_internal_len += 1
                     done = episode_internal_len >= args.max_timesteps
 
                     fresh_qpos, fresh_image, fresh_pose, fresh_timestamp_us = observe()
@@ -1628,17 +1887,18 @@ def main() -> int:
                         )
                         active_episode_recorder.record_transition(
                             episode_id=episode_id,
-                            step_id=episode_internal_len - 1,
-                            macro_id=episode_macro_len,
+                            step_id=task_internal_len - 1,
+                            macro_id=task_macro_len,
                             chunk_step=chunk_step,
                             obs_timestamp_us=obs_timestamp_us,
                             next_obs_timestamp_us=fresh_timestamp_us,
                             action_source=execution.action_source,
                             intervention=execution.keyboard_hit,
+                            # Visual rewards are computed after the complete
+                            # episode and rewritten into this CSV before GAE.
                             reward=(
-                                float(args.keyboard_penalty)
-                                if execution.keyboard_hit
-                                else 0.0
+                                0.0 if args.visual_reward else
+                                (float(args.keyboard_penalty) if execution.keyboard_hit else 0.0)
                             ),
                             done=done or quit_hit,
                             action=effective_action,
@@ -1647,31 +1907,38 @@ def main() -> int:
                             obs_pose=obs_pose,
                             next_obs_pose=fresh_pose,
                         )
+                    task_transition_macro_ids.append(task_macro_len)
                     current_pose = fresh_pose
                     current_obs_timestamp_us = fresh_timestamp_us
                     if quit_hit or done:
                         break
-                    if not infer_submitted:
+                    if adaptive_replan and not infer_submitted:
                         sampler.submit(fresh_qpos, fresh_image)
                         infer_submitted = True
-                    next_chunk = sampler.poll()
-                    if next_chunk is not None and executed_len >= 1:
-                        leftover = max_steps - executed_len
-                        if leftover > 0 and executed_len > 1:
-                            print(
-                                f"[replan] 新 chunk 就绪，丢弃旧 chunk 剩余 {leftover} 步 "
-                                f"(已执行 {executed_len})",
-                                flush=True,
-                            )
-                        break
+                    if adaptive_replan:
+                        next_chunk = sampler.poll()
+                        if next_chunk is not None and executed_len >= 1:
+                            leftover = max_steps - executed_len
+                            if leftover > 0 and executed_len > 1:
+                                print(
+                                    f"[replan] 新 chunk 就绪，丢弃旧 chunk 剩余 {leftover} 步 "
+                                    f"(已执行 {executed_len})",
+                                    flush=True,
+                                )
+                            break
 
                 if executed_len <= 0:
                     break
 
                 global_step += 1
-                reward = float(args.keyboard_penalty) if keyboard_hit else 0.0
+                reward = (
+                    0.0 if args.visual_reward else
+                    (float(args.keyboard_penalty) if keyboard_hit else 0.0)
+                )
                 episode_return += reward
                 episode_macro_len += 1
+                task_macro_len += 1
+                ep_global_steps.append(global_step)
                 ep_qpos.append(current_chunk.qpos.detach())
                 ep_images.append(current_chunk.image.detach())
                 ep_actions.append(current_chunk.action.detach())
@@ -1681,12 +1948,13 @@ def main() -> int:
                 ep_executed.append(int(executed_len))
                 if writer is not None:
                     writer.add_scalar("charts/keyboard_hit", float(keyboard_hit), global_step)
-                    writer.add_scalar("charts/step_reward", reward, global_step)
+                    if not args.visual_reward:
+                        writer.add_scalar("charts/step_reward", reward, global_step)
                     writer.add_scalar("charts/executed_len", float(executed_len), global_step)
+                reward_label = "pending_visual" if args.visual_reward else f"{reward:.3f}"
                 print(
-                    f"[REWARD] global_step={global_step}  reward={reward:.3f}  "
-                    f"keyboard={int(keyboard_hit)}  executed_len={executed_len}  "
-                    f"episode_return={episode_return:.3f}  "
+                    f"[REWARD] global_step={global_step} reward={reward_label} "
+                    f"keyboard={int(keyboard_hit)} executed_len={executed_len} "
                     f"episode={episode_id} macro={episode_macro_len}",
                     flush=True,
                 )
@@ -1694,6 +1962,9 @@ def main() -> int:
                 if quit_hit or done:
                     break
                 if next_chunk is None:
+                    if not infer_submitted:
+                        sampler.submit(fresh_qpos, fresh_image)
+                        infer_submitted = True
                     next_chunk = sampler.wait(args.observation_timeout_sec)
                 current_chunk = next_chunk
                 next_qpos = current_chunk.qpos
@@ -1701,13 +1972,97 @@ def main() -> int:
                 next_chunk = None
                 infer_submitted = False
 
+            continue_task = False
+            if not quit_hit and args.task_boundary_prompt:
+                choice = prompt_task_boundary()
+                continue_task = choice == "c"
+
+            episode_session_dir: Path | None = None
+            if active_episode_recorder is not None:
+                episode_session_dir = active_episode_recorder.session_dir
+                active_episode_recorder.close(final_transition_done=not quit_hit)
+                active_episode_recorder = None
+
+            if quit_hit:
+                print("[急停] 跳过未完成 episode 的视觉评分和 PPO replay")
+                finish_episode(True)
+                return 0
+
+            if args.visual_reward:
+                if episode_session_dir is None:
+                    raise RuntimeError("visual reward episode has no recorder directory")
+                if task_visual_session_dir is None:
+                    task_visual_session_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix=f"ppo_brush_visual_task_{visual_task_id:04d}_"
+                        )
+                    )
+                task_visual_frame_count = append_episode_to_visual_session(
+                    task_visual_session_dir,
+                    episode_session_dir,
+                    task_visual_frame_count,
+                    skip_initial_frame=bool(task_episode_dirs),
+                )
+                task_episode_dirs.append(episode_session_dir)
+                context = (
+                    f"task={visual_task_id} segment={task_segment_id}"
+                    if continue_task
+                    else "task_final"
+                )
+                print(
+                    f"[VISUAL] cumulative episode scoring: {episode_session_dir} "
+                    f"frames={task_visual_frame_count}",
+                    flush=True,
+                )
+                visual_result = score_recorded_episode(
+                    task_visual_session_dir,
+                    task_transition_macro_ids,
+                    visual_reward_config,
+                    detector_output_dir=episode_session_dir / "trajectory_rec_reward",
+                    score_report_path=episode_session_dir / "visual_reward.json",
+                    rewrite_rewards=False,
+                )
+                for task_episode_dir in task_episode_dirs:
+                    rewrite_transition_rewards(
+                        task_episode_dir / "world_model_transitions.csv",
+                        visual_result.step_rewards,
+                    )
+                macro_offset = task_macro_len - episode_macro_len
+                episode_return = apply_visual_result(
+                    visual_result,
+                    task_transition_macro_ids,
+                    ep_rewards,
+                    ep_global_steps,
+                    macro_offset,
+                    context,
+                )
+                visual_reward_config = replace(
+                    visual_reward_config,
+                    template_report=(
+                        visual_result.detector_report
+                        if continue_task or not args.task_boundary_prompt
+                        else None
+                    ),
+                    prefer_template=(
+                        continue_task and args.task_boundary_prompt
+                    ),
+                )
+
             committed = commit_episode_gae(
                 ep_qpos, ep_images, ep_actions, ep_logprobs, ep_rewards, ep_values, ep_executed
             )
-            if active_episode_recorder is not None:
-                active_episode_recorder.close()
-                active_episode_recorder = None
-            finish_episode(quit_hit)
+            if continue_task:
+                task_segment_id += 1
+            else:
+                visual_task_id += 1
+                task_transition_macro_ids.clear()
+                task_internal_len = 0
+                task_macro_len = 0
+                task_segment_id = 1
+                task_episode_dirs.clear()
+                task_visual_session_dir = None
+                task_visual_frame_count = 0
+            finish_episode(False, start_new_task=not continue_task)
             return committed
 
         def collect_episodes(n_episodes: int) -> int:
@@ -1848,6 +2203,7 @@ def main() -> int:
             active_episode_recorder.close()
         sampler.close()
         keys.close()
+        quit_listener.close()
         publisher.close()
         node.shutdown()
         if writer is not None:

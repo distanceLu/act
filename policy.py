@@ -21,6 +21,15 @@ def parse_action_loss_dims(spec, state_dim=None):
         return None
     if isinstance(spec, (str, int)):
         spec = [spec]
+    # Allow comma/space-joined tokens from shell, e.g. "dx,dy,dz" or "dx dy dz"
+    expanded = []
+    for item in spec:
+        if isinstance(item, str) and (',' in item or ' ' in item.strip()):
+            parts = [p.strip() for p in item.replace(',', ' ').split() if p.strip()]
+            expanded.extend(parts)
+        else:
+            expanded.append(item)
+    spec = expanded
     if len(spec) == 0:
         raise ValueError('action_loss_dims must not be empty; omit it to train all dims')
     name_to_idx = {n: i for i, n in enumerate(ACTION_DIM_NAMES)}

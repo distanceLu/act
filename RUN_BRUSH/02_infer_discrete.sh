@@ -13,7 +13,7 @@ LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 # ======================== 可直接修改的推理参数 ========================
 export SESSION="brush_infer_3cam_20260812_cmd_delta_perdim"
 # 必须指向 03_train_discrete.sh 新训出的目录（三相机：pool+pool1+paper_aruco）
-export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/yanjie/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim_20260813_144735}"
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026-08-19_20_cmd_delta_discrete_sft_20260821_095857/}"
 export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
 export BRUSH_TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
 export INFER_TASK_ID="0"
@@ -21,19 +21,33 @@ export INFER_ACTION_TYPE="discrete"
 
 export INFER_CAMERA_NAMES="pool pool1 paper_aruco"
 export INFER_CHUNK_SIZE="50"
-export INFER_MAX_TIMESTEPS="150"
-export INFER_SLEEP_SEC="0.18"
+export INFER_MAX_TIMESTEPS="1000"
+export INFER_SLEEP_SEC="0.05"
 export INFER_DEVICE="cuda"
 
 export INFER_DISCRETE_DECODE="sample"    # argmax | expectation | sample
 export INFER_DISCRETE_TEMPERATURE="1.0"
-export INFER_TARGET_DELTA_GAIN="1"
-export INFER_MAX_AMPLIFIED_STEP="0.01"
+export INFER_TARGET_DELTA_GAIN="1.0"
+export INFER_MAX_AMPLIFIED_STEP="0.05"
 export INFER_OBSERVATION_TIMEOUT_SEC="60"
 # 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP。须与训练一致。
 export USE_QPOS="${USE_QPOS:-0}"
 
 export SAFETY_MAX_STEP_M="0.25"
+# planes=已激活的新平面方案（当前默认）；legacy=旧 safety box 紧急回退。
+export SAFETY_MODE="${SAFETY_MODE:-planes}"
+case "${SAFETY_MODE}" in
+  legacy)
+    export SAFETY_WORKSPACE="${ROOT}/ros2_ws/scripts/workspace_limits.json"
+    ;;
+  planes)
+    export SAFETY_WORKSPACE="${SAFETY_PLANES_FILE:-${ROOT}/ros2_ws/scripts/workspace_planes_active.json}"
+    ;;
+  *)
+    echo "错误：SAFETY_MODE 只能是 legacy 或 planes，当前为 ${SAFETY_MODE}" >&2
+    exit 2
+    ;;
+esac
 export ROS_DOMAIN_ID="9"
 export PAPER_CAMERA_DEVICE="/dev/v4l/by-id/usb-Image+_4K_HD_Camera_YL-001-video-index0"
 export PAPER_CAMERA_HZ="20.0"
@@ -46,7 +60,8 @@ export INFER_RECORD_CSV="/tmp/infer_3cam_20260812_cmd_delta_perdim.csv"
 export INFER_AUTO_START="1"
 # infer 窗口逐步打印 delta x/y/z/rx/ry/rz（不再打印绝对 target）
 export INFER_PRINT_ACTION="delta"
-# 循环：infer → Enter=抬笔+小XY reset / c=不reset继续 / q=退出
+# 循环：infer → Enter=抬笔+小XY reset / c+Enter=不reset继续 / q+Enter=退出
+# 下一轮（Enter 或 c+Enter）都会在 INFER_RECORD_ROOT 下新建独立 session 目录
 export INFER_AUTO_LOOP="1"
 export INFER_RESET_LIFT_Z_MIN_M="${INFER_RESET_LIFT_Z_MIN_M:-0.10}"  # 抬笔 10cm
 export INFER_RESET_LIFT_Z_MAX_M="${INFER_RESET_LIFT_Z_MAX_M:-0.10}"  # 与 min 相同=固定 10cm
@@ -125,7 +140,7 @@ echo "decode=${INFER_DISCRETE_DECODE}, temperature=${INFER_DISCRETE_TEMPERATURE}
 echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP)"
 echo "action_mode=delta: target = current_pose + predicted_physical_delta"
 echo "print_action=${INFER_PRINT_ACTION}（infer 窗口逐步打印 dx/dy/dz 与 safety 是否过滤）"
-echo "auto_loop=${INFER_AUTO_LOOP}：Enter=抬笔 ${INFER_RESET_LIFT_Z_MIN_M}~${INFER_RESET_LIFT_Z_MAX_M}m + XY≤${INFER_RESET_XY_JITTER_M}m；c=不reset继续；q=退出（需聚焦 infer 窗口）"
+echo "auto_loop=${INFER_AUTO_LOOP}：Enter=抬笔 ${INFER_RESET_LIFT_Z_MIN_M}~${INFER_RESET_LIFT_Z_MAX_M}m + XY≤${INFER_RESET_XY_JITTER_M}m；c+Enter=不reset继续；q+Enter=退出（下一轮新建 ${INFER_RECORD_ROOT}/日期/时刻_毫秒/）"
 echo "keyboard_stop=${INFER_KEYBOARD_STOP}：推理中按 q 急停"
 echo "无需网页输入：约 12 秒后自动开始推理"
 

@@ -151,3 +151,5 @@ scripts/models/
 #data
 episodes/
 runs/
+trajectory_rec/
+RUN_BRUSH/workspace_plane_capture/

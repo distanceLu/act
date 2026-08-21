@@ -19,17 +19,17 @@ else
   export BRUSH_CKPT_DIR
 fi
 # 默认从头训；如需热启动，显式设置 INIT_CKPT=/path/to/policy_*.ckpt
-INIT_CKPT="${INIT_CKPT:-}"
+INIT_CKPT=""
 # 离散 bin 表每次都从 DATASET_DIR 的全部 action 重新统计
 # 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP
 export USE_QPOS="${USE_QPOS:-0}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export ALLOW_OVERWRITE="${ALLOW_OVERWRITE:-0}"
-# 只对这些动作维算 CE/L1；空字符串=全维。默认 dx,dy,dz
-ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dx,dy,dz}"
+# 只对这些动作维算 CE/L1；空字符串=全维。须用空格分隔（勿用逗号）
+ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dx dy dz}"
 
 TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
-DATASET_DIR="/data/lcx_workspace/outputs/hdf5/2026-08-17_18_dualpool_paper_cmd_delta"
+DATASET_DIR="/data/lcx_workspace/outputs/hdf5/2026-08-19_dualpool_paper_cmd_delta"
 POLICY_CLASS="ACT"
 ACTION_TYPE="discrete"
 NUM_ACTION_BINS=256
