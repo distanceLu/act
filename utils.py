@@ -7,8 +7,39 @@ from torch.utils.data import DataLoader
 import IPython
 e = IPython.embed
 
+
+def _validate_min_delta_xyz_m(min_delta_xyz_m):
+    """Return non-negative XYZ action thresholds in metres."""
+    if min_delta_xyz_m is None:
+        values = np.zeros(3, dtype=np.float32)
+    else:
+        values = np.asarray(min_delta_xyz_m, dtype=np.float32).reshape(-1)
+    if values.shape != (3,):
+        raise ValueError(
+            f'min_delta_xyz_m must contain exactly 3 values, got shape {values.shape}'
+        )
+    if not np.all(np.isfinite(values)) or np.any(values < 0):
+        raise ValueError(f'min_delta_xyz_m must be finite and non-negative, got {values}')
+    return values
+
+
+def xyz_action_valid_mask(actions, min_delta_xyz_m):
+    """Keep an action when any translation axis reaches its own threshold.
+
+    Rotation dimensions never participate in this decision. The returned mask
+    has the action leading dimensions, i.e. [T] for an action array [T, D].
+    """
+    actions = np.asarray(actions)
+    if actions.ndim < 2 or actions.shape[-1] < 3:
+        raise ValueError(f'actions must have shape [..., D] with D >= 3, got {actions.shape}')
+    thresholds = _validate_min_delta_xyz_m(min_delta_xyz_m)
+    return np.any(np.abs(actions[..., :3]) >= thresholds, axis=-1)
+
+
 class EpisodicDataset(torch.utils.data.Dataset):
-    def __init__(self, episode_ids, dataset_dir, camera_names, norm_stats, max_episode_len=None, action_offset=None, no_qpos=False):
+    def __init__(self, episode_ids, dataset_dir, camera_names, norm_stats,
+                 max_episode_len=None, action_offset=None, no_qpos=False,
+                 min_delta_xyz_m=None):
         super(EpisodicDataset).__init__()
         self.episode_ids = episode_ids
         self.dataset_dir = dataset_dir
@@ -17,6 +48,7 @@ class EpisodicDataset(torch.utils.data.Dataset):
         self.max_episode_len = max_episode_len
         self.action_offset = action_offset
         self.no_qpos = bool(no_qpos)
+        self.min_delta_xyz_m = _validate_min_delta_xyz_m(min_delta_xyz_m)
         self.is_sim = None
         self.__getitem__(0) # initialize self.is_sim
 
@@ -62,6 +94,13 @@ class EpisodicDataset(torch.utils.data.Dataset):
         padded_action[:action_len] = action[:action_len]
         is_pad = np.zeros(max_episode_len)
         is_pad[action_len:] = 1
+        if action_len > 0:
+            # Keep the complete timeline, but mask a translation only when all
+            # three axes are below their own thresholds.
+            xyz_valid = xyz_action_valid_mask(
+                padded_action[:action_len], self.min_delta_xyz_m
+            )
+            is_pad[:action_len] = ~xyz_valid
 
         # new axis for different cameras
         all_cam_images = []
@@ -238,7 +277,9 @@ def resolve_discrete_bin_bounds(ckpt_dir, stats, cli_min=None, cli_max=None, req
     )
 
 
-def get_norm_stats(dataset_dir, num_episodes, action_bin_pad_frac=0.05):
+def get_norm_stats(dataset_dir, num_episodes, action_bin_pad_frac=0.05,
+                   min_delta_xyz_m=None):
+    min_delta_xyz_m = _validate_min_delta_xyz_m(min_delta_xyz_m)
     all_qpos_data = []
     all_action_data = []
     episode_lens = []
@@ -253,9 +294,22 @@ def get_norm_stats(dataset_dir, num_episodes, action_bin_pad_frac=0.05):
     all_qpos_data = torch.cat(all_qpos_data, dim=0)
     all_action_data = torch.cat(all_action_data, dim=0)
 
-    # normalize action data (used by continuous ACT; discrete may ignore via normalize_action=False)
-    action_mean = all_action_data.mean(dim=0, keepdim=True)
-    action_std = all_action_data.std(dim=0, keepdim=True, unbiased=False)
+    action_valid_np = xyz_action_valid_mask(all_action_data.numpy(), min_delta_xyz_m)
+    action_valid = torch.from_numpy(action_valid_np)
+    action_total_count = int(all_action_data.shape[0])
+    action_retained_count = int(action_valid.sum().item())
+    action_filtered_count = action_total_count - action_retained_count
+    if action_retained_count == 0:
+        thresholds_mm = (min_delta_xyz_m * 1000.0).tolist()
+        raise ValueError(
+            'XYZ action filtering removed every action; lower the thresholds. '
+            f'min_delta_xyz_mm={thresholds_mm}'
+        )
+    filtered_action_data = all_action_data[action_valid]
+
+    # Stats and discrete bin bounds use retained actions only.
+    action_mean = filtered_action_data.mean(dim=0, keepdim=True)
+    action_std = filtered_action_data.std(dim=0, keepdim=True, unbiased=False)
     action_std = torch.clip(action_std, 1e-2, np.inf) # clipping
 
     # normalize qpos data
@@ -265,19 +319,29 @@ def get_norm_stats(dataset_dir, num_episodes, action_bin_pad_frac=0.05):
 
     # Physical per-dim bin bounds for discrete ACT (same timing as mean/std).
     action_bin_min, action_bin_max = compute_per_dim_action_bin_bounds(
-        all_action_data, pad_frac=action_bin_pad_frac
+        filtered_action_data, pad_frac=action_bin_pad_frac
     )
 
     stats = {"action_mean": action_mean.numpy().squeeze(), "action_std": action_std.numpy().squeeze(),
              "qpos_mean": qpos_mean.numpy().squeeze(), "qpos_std": qpos_std.numpy().squeeze(),
              "action_bin_min": action_bin_min, "action_bin_max": action_bin_max,
              "action_bin_pad_frac": float(action_bin_pad_frac),
+             "min_delta_xyz_m": min_delta_xyz_m.astype(np.float64),
+             "min_delta_xyz_mm": (min_delta_xyz_m * 1000.0).astype(np.float64),
+             "action_filter_rule": "keep_if_any_abs_xyz_gte_own_threshold",
+             "action_filter_total_count": action_total_count,
+             "action_filter_retained_count": action_retained_count,
+             "action_filter_filtered_count": action_filtered_count,
+             "action_filter_retained_percent": 100.0 * action_retained_count / action_total_count,
+             "action_filter_filtered_percent": 100.0 * action_filtered_count / action_total_count,
              "example_qpos": qpos, "episode_lens": episode_lens, "max_episode_len": max(episode_lens)}
 
     return stats
 
 
-def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val, max_episode_len=None, action_offset=None, no_qpos=False, normalize_action=True):
+def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_size_val,
+              max_episode_len=None, action_offset=None, no_qpos=False,
+              normalize_action=True, min_delta_xyz_m=None):
     print(f'\nData from: {dataset_dir}\n')
     # obtain train test split
     train_ratio = 0.8
@@ -286,7 +350,10 @@ def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_s
     val_indices = shuffled_indices[int(train_ratio * num_episodes):]
 
     # obtain normalization stats for qpos and action (+ physical bin bounds)
-    norm_stats = get_norm_stats(dataset_dir, num_episodes)
+    min_delta_xyz_m = _validate_min_delta_xyz_m(min_delta_xyz_m)
+    norm_stats = get_norm_stats(
+        dataset_dir, num_episodes, min_delta_xyz_m=min_delta_xyz_m
+    )
     norm_stats["normalize_action"] = bool(normalize_action)
     if max_episode_len is None:
         max_episode_len = norm_stats["max_episode_len"]
@@ -294,10 +361,31 @@ def load_data(dataset_dir, num_episodes, camera_names, batch_size_train, batch_s
         print('no_qpos=1: network state input will be zeros (TCP proprio withheld)')
     if not normalize_action:
         print('normalize_action=0: dataset returns raw physical actions (discrete bin space)')
+    thresholds_mm = norm_stats['min_delta_xyz_mm']
+    print(
+        'XYZ action filter: keep when '
+        f'|dx|>={thresholds_mm[0]:.3f} mm OR '
+        f'|dy|>={thresholds_mm[1]:.3f} mm OR '
+        f'|dz|>={thresholds_mm[2]:.3f} mm'
+    )
+    print(
+        'XYZ action filter counts: '
+        f"retained={norm_stats['action_filter_retained_count']}/"
+        f"{norm_stats['action_filter_total_count']} "
+        f"({norm_stats['action_filter_retained_percent']:.2f}%), "
+        f"filtered={norm_stats['action_filter_filtered_count']} "
+        f"({norm_stats['action_filter_filtered_percent']:.2f}%)"
+    )
 
     # construct dataset and dataloader
-    train_dataset = EpisodicDataset(train_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset, no_qpos=no_qpos)
-    val_dataset = EpisodicDataset(val_indices, dataset_dir, camera_names, norm_stats, max_episode_len, action_offset, no_qpos=no_qpos)
+    train_dataset = EpisodicDataset(
+        train_indices, dataset_dir, camera_names, norm_stats, max_episode_len,
+        action_offset, no_qpos=no_qpos, min_delta_xyz_m=min_delta_xyz_m
+    )
+    val_dataset = EpisodicDataset(
+        val_indices, dataset_dir, camera_names, norm_stats, max_episode_len,
+        action_offset, no_qpos=no_qpos, min_delta_xyz_m=min_delta_xyz_m
+    )
     train_dataloader = DataLoader(train_dataset, batch_size=batch_size_train, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size_val, shuffle=True, pin_memory=True, num_workers=1, prefetch_factor=1)
 

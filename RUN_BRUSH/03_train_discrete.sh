@@ -11,7 +11,7 @@ ROOT="/data/lcx_workspace"
 ACT_ROOT="${ROOT}/act"
 
 # ======================== 可直接修改的训练参数 ========================
-CKPT_BASE="${BRUSH_CKPT_BASE:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_08_12_dualpool_paper_cmd_delta_discrete_b1_perdim}"
+CKPT_BASE="${BRUSH_CKPT_BASE:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_08_28_dualpool_paper_cmd_delta_discrete_b1_perdim}"
 RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 if [[ -z "${BRUSH_CKPT_DIR:-}" ]]; then
   export BRUSH_CKPT_DIR="${CKPT_BASE}_${RUN_STAMP}"
@@ -27,9 +27,14 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export ALLOW_OVERWRITE="${ALLOW_OVERWRITE:-0}"
 # 只对这些动作维算 CE/L1；空字符串=全维。须用空格分隔（勿用逗号）
 ACTION_LOSS_DIMS="${ACTION_LOSS_DIMS:-dx dy dz}"
+# XYZ 联合小动作过滤：任一轴达到各自阈值即保留；三轴全小才屏蔽。
+# 三个值都设为 0 可运行不过滤的 A/B 对照组。
+MIN_DELTA_X_MM="${MIN_DELTA_X_MM:-0.5}"
+MIN_DELTA_Y_MM="${MIN_DELTA_Y_MM:-0.5}"
+MIN_DELTA_Z_MM="${MIN_DELTA_Z_MM:-0.5}"
 
 TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
-DATASET_DIR="/data/lcx_workspace/outputs/hdf5/2026-08-19_dualpool_paper_cmd_delta"
+DATASET_DIR="${DATASET_DIR:-/data/lcx_workspace/outputs/hdf5/2026-08-19_20_dualpool_paper_cmd_delta_20260821_095857}"
 POLICY_CLASS="ACT"
 ACTION_TYPE="discrete"
 NUM_ACTION_BINS=256
@@ -95,6 +100,7 @@ else
   echo "action_loss_dims=all"
 fi
 echo "USE_QPOS=${USE_QPOS} (0=网络不喂 TCP/qpos)"
+echo "xyz_filter=keep if |dx|>=${MIN_DELTA_X_MM}mm OR |dy|>=${MIN_DELTA_Y_MM}mm OR |dz|>=${MIN_DELTA_Z_MM}mm"
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 echo "epochs=${NUM_EPOCHS} batch=${BATCH_SIZE} lr=${LR} chunk=${CHUNK_SIZE} bins=${NUM_ACTION_BINS}"
 
@@ -105,6 +111,9 @@ exec python3 imitate_episodes.py \
   --policy_class "${POLICY_CLASS}" \
   --action_type "${ACTION_TYPE}" \
   --num_action_bins "${NUM_ACTION_BINS}" \
+  --min_delta_x_mm "${MIN_DELTA_X_MM}" \
+  --min_delta_y_mm "${MIN_DELTA_Y_MM}" \
+  --min_delta_z_mm "${MIN_DELTA_Z_MM}" \
   "${LOSS_DIM_ARGS[@]}" \
   "${INIT_CKPT_ARGS[@]}" \
   --kl_weight "${KL_WEIGHT}" \

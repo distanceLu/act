@@ -187,6 +187,16 @@ def main(args):
         exit()
 
     no_qpos = bool(args.get('no_qpos', False))
+    min_delta_xyz_mm = np.asarray(
+        [args['min_delta_x_mm'], args['min_delta_y_mm'], args['min_delta_z_mm']],
+        dtype=np.float64,
+    )
+    if not np.all(np.isfinite(min_delta_xyz_mm)) or np.any(min_delta_xyz_mm < 0):
+        raise ValueError(
+            '--min_delta_{x,y,z}_mm values must be finite and non-negative, '
+            f'got {min_delta_xyz_mm.tolist()}'
+        )
+    min_delta_xyz_m = min_delta_xyz_mm / 1000.0
     # Discrete ACT: no action normalization; bins live in physical space.
     normalize_action = action_type != 'discrete'
     train_dataloader, val_dataloader, stats, _ = load_data(
@@ -199,6 +209,7 @@ def main(args):
         action_offset=action_offset,
         no_qpos=no_qpos,
         normalize_action=normalize_action,
+        min_delta_xyz_m=min_delta_xyz_m,
     )
     effective_max_episode_len = max_episode_len or stats['max_episode_len']
     if policy_class == 'ACT':
@@ -211,6 +222,7 @@ def main(args):
     stats['action_type'] = config['action_type']
     stats['use_qpos'] = not no_qpos
     stats['no_qpos'] = no_qpos
+    config['min_delta_xyz_mm'] = min_delta_xyz_mm.tolist()
     if policy_config.get('action_loss_dims') is not None:
         stats['action_loss_dims'] = list(policy_config['action_loss_dims'])
         print(f"action_loss_dims={stats['action_loss_dims']} (other dims masked in CE/L1)")
@@ -661,6 +673,19 @@ if __name__ == '__main__':
              'Accepts indices and/or names: dx dy dz drx dry drz. '
              'Example for z-only: --action_loss_dims dz   (or 2). '
              'Default: all dims.',
+    )
+    parser.add_argument(
+        '--min_delta_x_mm', type=float, default=0.0,
+        help='Minimum |dx| in mm for the joint XYZ action filter. '
+             'An action is retained when any XYZ axis reaches its threshold.',
+    )
+    parser.add_argument(
+        '--min_delta_y_mm', type=float, default=0.0,
+        help='Minimum |dy| in mm for the joint XYZ action filter.',
+    )
+    parser.add_argument(
+        '--min_delta_z_mm', type=float, default=0.0,
+        help='Minimum |dz| in mm for the joint XYZ action filter.',
     )
     parser.add_argument(
         '--init_ckpt',

@@ -245,7 +245,8 @@ class ACTPolicy(nn.Module):
                 valid_action = valid_action & dim_mask.view(1, 1, -1)
             if self.action_type == 'continuous':
                 all_l1 = F.l1_loss(actions, a_hat, reduction='none')
-                l1 = all_l1.masked_select(valid_action.expand_as(all_l1)).mean()
+                selected_l1 = all_l1.masked_select(valid_action.expand_as(all_l1))
+                l1 = selected_l1.mean() if selected_l1.numel() else a_hat.sum() * 0.0
                 loss_dict['l1'] = l1
                 imitation_loss = l1
             elif self.action_type == 'discrete':
@@ -255,12 +256,14 @@ class ACTPolicy(nn.Module):
                     action_bins.reshape(-1),
                     reduction='none',
                 ).view_as(actions)
-                ce = ce.masked_select(valid_action.expand_as(ce)).mean()
+                selected_ce = ce.masked_select(valid_action.expand_as(ce))
+                ce = selected_ce.mean() if selected_ce.numel() else a_hat.sum() * 0.0
                 loss_dict['ce'] = ce
                 imitation_loss = ce
             else:
                 raise ValueError(f'Unsupported action_type: {self.action_type}')
             loss_dict['kl'] = total_kld[0]
+            loss_dict['valid_action_steps'] = (~is_pad).sum().detach()
             loss_dict['loss'] = imitation_loss + loss_dict['kl'] * self.kl_weight
             return loss_dict
         else: # inference time
