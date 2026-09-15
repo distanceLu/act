@@ -13,8 +13,8 @@ LAUNCHER="${ROOT}/ros2_ws/scripts/run_infer_dualpool_paper.sh"
 # ======================== 可直接修改的推理参数 ========================
 export SESSION="brush_infer_3cam_20260812_cmd_delta_perdim"
 # 必须指向 03_train_discrete.sh 新训出的目录（三相机：pool+pool1+paper_aruco）
-export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026-08-19_20_cmd_delta_discrete_sft_20260821_095857/}"
-export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_last.ckpt}"
+export BRUSH_CKPT_DIR="${BRUSH_CKPT_DIR:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_09_03_dualpool_paper_transformer_lastlayer_20260903_170142/}"
+export BRUSH_CKPT_NAME="${BRUSH_CKPT_NAME:-policy_epoch_600_seed_0.ckpt}"
 export BRUSH_TASK_NAME="brush_tool_pose_2026_08_12_dualpool_paper_cmd_delta"
 export INFER_TASK_ID="0"
 export INFER_ACTION_TYPE="discrete"
@@ -33,7 +33,7 @@ export INFER_OBSERVATION_TIMEOUT_SEC="60"
 # 0=不给网络喂 TCP/qpos（默认）；1=喂当前实际 TCP。须与训练一致。
 export USE_QPOS="${USE_QPOS:-0}"
 
-export SAFETY_MAX_STEP_M="0.25"
+export SAFETY_MAX_STEP_M="${SAFETY_MAX_STEP_M:-0.005}"
 # planes=已激活的新平面方案（当前默认）；legacy=旧 safety box 紧急回退。
 export SAFETY_MODE="${SAFETY_MODE:-planes}"
 case "${SAFETY_MODE}" in

@@ -11,7 +11,7 @@ ROOT="/data/lcx_workspace"
 ACT_ROOT="${ROOT}/act"
 
 # ======================== 可直接修改的训练参数 ========================
-CKPT_BASE="${BRUSH_CKPT_BASE:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_08_28_dualpool_paper_cmd_delta_discrete_b1_perdim}"
+CKPT_BASE="${BRUSH_CKPT_BASE:-/data/lcx_workspace/outputs/checkpoint/brush_policy_3cam_2026_09_03_dualpool_paper_transformer_lastlayer}"
 RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 if [[ -z "${BRUSH_CKPT_DIR:-}" ]]; then
   export BRUSH_CKPT_DIR="${CKPT_BASE}_${RUN_STAMP}"

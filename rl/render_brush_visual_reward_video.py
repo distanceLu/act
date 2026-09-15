@@ -26,15 +26,18 @@ from brush_visual_reward import (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Score paper-camera frames and render H.264 reward videos. Pass a single "
-            "camera_paper_aruco directory for the original single-sequence mode, or "
-            "pass a date directory together with --ratio for batch mode."
+            "Score paper-camera frames and render H.264 reward videos. Pass a video, "
+            "a single camera_paper_aruco directory, or a date directory together "
+            "with --ratio for batch mode."
         )
     )
     parser.add_argument(
         "sequence_dir",
         type=Path,
-        help="camera_paper_aruco directory, or a date directory when --ratio is set",
+        help=(
+            "input video, camera_paper_aruco directory, or a date directory when "
+            "--ratio is set"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -59,8 +62,25 @@ def parse_args() -> argparse.Namespace:
         help="camera subdirectory to process in every episode",
     )
     parser.add_argument("--video-name", default="brush_visual_reward.mp4")
-    parser.add_argument("--fps", type=float, default=20.0)
-    parser.add_argument("--roi", default="250,180,1400,300")
+    parser.add_argument(
+        "--fps",
+        type=float,
+        help="output FPS (video input defaults to source FPS; image input defaults to 20)",
+    )
+    parser.add_argument(
+        "--video-detection-width",
+        type=int,
+        default=1920,
+        help=(
+            "decode video frames at this width for trajectory_rec; height preserves "
+            "aspect ratio (default: 1920, use 0 to preserve source resolution)"
+        ),
+    )
+    parser.add_argument(
+        "--roi",
+        help=("ROI as X,Y,WIDTH,HEIGHT; video input defaults to an automatic "
+              "full-width search ROI, image input defaults to 250,180,1400,300"),
+    )
     parser.add_argument("--reference-frame", type=int, default=1)
     parser.add_argument("--median-window", type=int, default=5)
     parser.add_argument("--search-samples", type=int, default=12)
@@ -188,8 +208,67 @@ def encode_mp4(frames_dir: Path, video_path: Path, fps: float) -> None:
         raise RuntimeError(f"ffmpeg failed ({completed.returncode}): {completed.stderr.strip()}")
 
 
+def probe_video(video_path: Path) -> dict[str, float | int]:
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError(f"failed to open video: {video_path}")
+    try:
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        width = int(round(capture.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        height = int(round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        frame_count = int(round(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+    finally:
+        capture.release()
+    if not math.isfinite(fps) or fps <= 0 or width <= 0 or height <= 0:
+        raise RuntimeError(
+            f"invalid video metadata: fps={fps}, width={width}, height={height}"
+        )
+    return {"fps": fps, "width": width, "height": height,
+            "frame_count": frame_count}
+
+
+def extract_video_frames(
+    video_path: Path, frames_dir: Path, detection_width: int
+) -> tuple[list[Path], dict[str, float | int]]:
+    if detection_width < 0:
+        raise ValueError("video detection width must be non-negative")
+    metadata = probe_video(video_path)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for old_frame in frames_dir.glob("frame_*.jpg"):
+        old_frame.unlink()
+
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path),
+    ]
+    source_width = int(metadata["width"])
+    if detection_width > 0 and detection_width != source_width:
+        command += ["-vf", f"scale={detection_width}:-2:flags=lanczos"]
+    command += [
+        "-fps_mode", "passthrough", "-q:v", "2",
+        str(frames_dir / "frame_%06d.jpg"),
+    ]
+    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg frame extraction failed ({completed.returncode}): "
+            f"{completed.stderr.strip()}"
+        )
+    images = sorted(frames_dir.glob("frame_*.jpg"))
+    if not images:
+        raise RuntimeError(f"ffmpeg extracted no frames from {video_path}")
+    extracted = cv2.imread(str(images[0]), cv2.IMREAD_COLOR)
+    if extracted is None:
+        raise RuntimeError(f"failed to read extracted frame: {images[0]}")
+    metadata["detection_width"] = int(extracted.shape[1])
+    metadata["detection_height"] = int(extracted.shape[0])
+    metadata["extracted_frame_count"] = len(images)
+    return images, metadata
+
+
 def render_sequence(
-    args: argparse.Namespace, sequence_dir: Path, output_dir: Path
+    args: argparse.Namespace, sequence_dir: Path, output_dir: Path,
+    source_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     images = sorted(sequence_dir.glob("*.jpg"))
     if not images:
@@ -216,6 +295,8 @@ def render_sequence(
     output_dir.mkdir(parents=True, exist_ok=True)
     frames_dir = output_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
+    for old_frame in frames_dir.glob("frame_*.jpg"):
+        old_frame.unlink()
     detector_report_path = run_trajectory_conversion(
         sequence_dir, output_dir / "trajectory_rec", config
     )
@@ -303,6 +384,8 @@ def render_sequence(
         "annotated_frames_dir": str(frames_dir),
         "video": str(video_path),
     }
+    if source_metadata is not None:
+        summary["source_video"] = source_metadata
     summary_path = output_dir / "reward_summary.json"
     summary_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -379,9 +462,41 @@ def run_batch(args: argparse.Namespace) -> int:
 def main() -> int:
     args = parse_args()
     if args.ratio is not None:
+        if args.sequence_dir.is_file():
+            raise ValueError("--ratio batch mode requires a date directory, not a video")
+        if args.fps is None:
+            args.fps = 20.0
+        if args.roi is None:
+            args.roi = "250,180,1400,300"
         return run_batch(args)
 
-    summary = render_sequence(args, args.sequence_dir, args.output_dir)
+    source_metadata: dict[str, Any] | None = None
+    sequence_dir = args.sequence_dir
+    if sequence_dir.is_file():
+        source_video = sequence_dir.resolve()
+        extracted_dir = args.output_dir / "source_frames"
+        _, video_metadata = extract_video_frames(
+            source_video, extracted_dir, args.video_detection_width
+        )
+        if args.fps is None:
+            args.fps = float(video_metadata["fps"])
+        source_metadata = {"path": str(source_video), **video_metadata}
+        if args.roi is None:
+            detection_width = int(video_metadata["detection_width"])
+            detection_height = int(video_metadata["detection_height"])
+            roi_height = min(detection_height, max(360, round(detection_width * 0.3125)))
+            args.roi = f"0,0,{detection_width},{roi_height}"
+            source_metadata["automatic_roi"] = args.roi
+        sequence_dir = extracted_dir
+    else:
+        if args.fps is None:
+            args.fps = 20.0
+        if args.roi is None:
+            args.roi = "250,180,1400,300"
+
+    summary = render_sequence(
+        args, sequence_dir, args.output_dir, source_metadata=source_metadata
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

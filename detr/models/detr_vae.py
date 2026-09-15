@@ -183,12 +183,12 @@ class DETRVAE(nn.Module):
                 proprio_input,
                 self.additional_pos_embed.weight,
                 task_input=task_input,
-            )[0]
+            )[-1]
         else:
             qpos = self.input_proj_robot_state(qpos)
             env_state = self.input_proj_env_state(env_state)
             transformer_input = torch.cat([qpos, env_state], axis=1) # seq length = 2
-            hs = self.transformer(transformer_input, None, self.query_embed.weight, self.pos.weight)[0]
+            hs = self.transformer(transformer_input, None, self.query_embed.weight, self.pos.weight)[-1]
         a_hat = self.action_head(hs)
         if self.action_type == "discrete":
             a_hat = a_hat.view(*a_hat.shape[:-1], self.state_dim, self.num_action_bins)
